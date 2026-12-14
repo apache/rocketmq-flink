@@ -17,7 +17,7 @@ public class AverageAllocateStrategy implements AllocateStrategy {
     @Override
     public Map<Integer, Set<RocketMQSourceSplit>> allocate(
             Collection<RocketMQSourceSplit> mqAll, int parallelism) {
-        return null;
+        return allocate(mqAll, parallelism, 0);
     }
 
     @Override
