@@ -485,7 +485,8 @@ public class RocketMQSourceEnumerator
                                                 new RocketMQSourceSplit(
                                                         mq,
                                                         // A surviving queue normally has a reported
-                                                        // offset; fall back to 0 to avoid an unboxing
+                                                        // offset; fall back to 0 to avoid an
+                                                        // unboxing
                                                         // NPE if it has not been checkpointed yet.
                                                         checkedOffsets.getOrDefault(mq, 0L),
                                                         stoppingOffsets.getOrDefault(
@@ -559,8 +560,7 @@ public class RocketMQSourceEnumerator
                         if (!split.getIsIncrease()) {
                             continue;
                         }
-                        Integer previousOwner =
-                                reflectedQueueToTaskId.get(split.getMessageQueue());
+                        Integer previousOwner = reflectedQueueToTaskId.get(split.getMessageQueue());
                         // A newly discovered queue has no previous owner: it is a fresh
                         // assignment, not a migration. Skip instead of unboxing null.
                         if (previousOwner == null) {
@@ -674,8 +674,7 @@ public class RocketMQSourceEnumerator
                                         .add(split);
                                 this.checkedOffsets.put(
                                         split.getMessageQueue(), split.getStoppingOffset());
-                                this.reflectedQueueToTaskId.put(
-                                        split.getMessageQueue(), taskId);
+                                this.reflectedQueueToTaskId.put(split.getMessageQueue(), taskId);
                                 this.allocatedSet.put(split.getMessageQueue(), (byte) 1);
                             });
         }

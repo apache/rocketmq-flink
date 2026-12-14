@@ -83,8 +83,10 @@ public class RocketMQSourceEnumeratorRevokedOffsetResumeTest
         initializeAndApply(e, queues(), queues(q0));
 
         Object increase = initializeAndApply(e, queues(q0, q1), queues());
-        assertThat(splitFor(splitsOf(increase, "increaseSet"), q0).getStartingOffset()).isEqualTo(42L);
-        assertThat(splitFor(splitsOf(increase, "increaseSet"), q1).getStartingOffset()).isEqualTo(0L);
+        assertThat(splitFor(splitsOf(increase, "increaseSet"), q0).getStartingOffset())
+                .isEqualTo(42L);
+        assertThat(splitFor(splitsOf(increase, "increaseSet"), q1).getStartingOffset())
+                .isEqualTo(0L);
     }
 
     @Test
@@ -100,7 +102,8 @@ public class RocketMQSourceEnumeratorRevokedOffsetResumeTest
         assertThat(revokedQueueOffsets(e)).isEmpty();
 
         Object increase = initializeAndApply(e, queues(q0), queues());
-        assertThat(splitFor(splitsOf(increase, "increaseSet"), q0).getStartingOffset()).isEqualTo(0L);
+        assertThat(splitFor(splitsOf(increase, "increaseSet"), q0).getStartingOffset())
+                .isEqualTo(0L);
     }
 
     private static RocketMQSourceEnumerator enumeratorWithOffsets(long minOffset, long maxOffset)

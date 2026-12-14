@@ -101,7 +101,11 @@ abstract class RocketMQSourceEnumeratorTestBase {
         Configuration cfg = new Configuration();
         cfg.set(RocketMQSourceOptions.TOPIC, TOPIC);
         return new RocketMQSourceEnumerator(
-                starting, stopping, Boundedness.CONTINUOUS_UNBOUNDED, cfg, mockContext(parallelism));
+                starting,
+                stopping,
+                Boundedness.CONTINUOUS_UNBOUNDED,
+                cfg,
+                mockContext(parallelism));
     }
 
     protected static RocketMQSourceEnumerator enumerator(int parallelism) {
@@ -124,10 +128,14 @@ abstract class RocketMQSourceEnumeratorTestBase {
         return (T) f.get(e);
     }
 
-    protected static Object sourceChangeResult(Set<MessageQueue> increase, Set<MessageQueue> decrease)
-            throws Exception {
+    protected static Object sourceChangeResult(
+            Set<MessageQueue> increase, Set<MessageQueue> decrease) throws Exception {
         return newPrivate(
-                "RocketMQSourceEnumerator$SourceChangeResult", Set.class, Set.class, increase, decrease);
+                "RocketMQSourceEnumerator$SourceChangeResult",
+                Set.class,
+                Set.class,
+                increase,
+                decrease);
     }
 
     protected static Object splitChangeResult(
@@ -160,8 +168,8 @@ abstract class RocketMQSourceEnumeratorTestBase {
         invoke(m, e, splitChangeResult, t);
     }
 
-    protected static void calculateSplitAssignment(RocketMQSourceEnumerator e, Object splitChangeResult)
-            throws Exception {
+    protected static void calculateSplitAssignment(
+            RocketMQSourceEnumerator e, Object splitChangeResult) throws Exception {
         Method m =
                 RocketMQSourceEnumerator.class.getDeclaredMethod(
                         "calculateSplitAssignment", splitChangeResult.getClass());
@@ -181,7 +189,9 @@ abstract class RocketMQSourceEnumeratorTestBase {
         invoke(m, e, result, null);
     }
 
-    /** Initializer (worker step) followed by the coordinator callback, as callAsync sequences them. */
+    /**
+     * Initializer (worker step) followed by the coordinator callback, as callAsync sequences them.
+     */
     protected static Object initializeAndApply(
             RocketMQSourceEnumerator e, Set<MessageQueue> increase, Set<MessageQueue> decrease)
             throws Exception {
@@ -236,7 +246,9 @@ abstract class RocketMQSourceEnumeratorTestBase {
     }
 
     protected static void setAllocated(
-            RocketMQSourceEnumerator e, Map<MessageQueue, Integer> owners, Map<MessageQueue, Long> offsets)
+            RocketMQSourceEnumerator e,
+            Map<MessageQueue, Integer> owners,
+            Map<MessageQueue, Long> offsets)
             throws Exception {
         Map<MessageQueue, Byte> allocated = field(e, "allocatedSet");
         Map<MessageQueue, Integer> reflected = field(e, "reflectedQueueToTaskId");
@@ -267,7 +279,8 @@ abstract class RocketMQSourceEnumeratorTestBase {
         return (Set<RocketMQSourceSplit>) f.get(splitChangeResult);
     }
 
-    protected static RocketMQSourceSplit splitFor(Set<RocketMQSourceSplit> splits, MessageQueue mq) {
+    protected static RocketMQSourceSplit splitFor(
+            Set<RocketMQSourceSplit> splits, MessageQueue mq) {
         return splits.stream()
                 .filter(s -> s.getMessageQueue().equals(mq))
                 .findFirst()
@@ -277,7 +290,8 @@ abstract class RocketMQSourceEnumeratorTestBase {
     // ---------- reflection plumbing ----------
 
     private static Object newPrivate(
-            String innerClassName, Class<?> p1, Class<?> p2, Object a1, Object a2) throws Exception {
+            String innerClassName, Class<?> p1, Class<?> p2, Object a1, Object a2)
+            throws Exception {
         Class<?> cls =
                 Class.forName(
                         "org.apache.flink.connector.rocketmq.source.enumerator." + innerClassName);

@@ -48,10 +48,13 @@ public class RocketMQSourceEnumeratorLoadBalanceRegressionTest
         RocketMQSourceEnumerator e = enumerator(2);
         setAllocated(e, owners(q(0), 0, q(1), 1), offsets(q(0), 10L, q(1), 20L));
 
-        calculateSplitAssignment(e, splitChangeResult(splits(increaseSplit(q(2))), splits(decreaseSplit(q(0)))));
+        calculateSplitAssignment(
+                e, splitChangeResult(splits(increaseSplit(q(2))), splits(decreaseSplit(q(0)))));
 
-        assertThat(pendingSplits(e)).anyMatch(s -> s.getMessageQueue().equals(q(2)) && s.getIsIncrease());
-        assertThat(pendingSplits(e)).anyMatch(s -> s.getMessageQueue().equals(q(0)) && !s.getIsIncrease());
+        assertThat(pendingSplits(e))
+                .anyMatch(s -> s.getMessageQueue().equals(q(2)) && s.getIsIncrease());
+        assertThat(pendingSplits(e))
+                .anyMatch(s -> s.getMessageQueue().equals(q(0)) && !s.getIsIncrease());
     }
 
     /** Fix G: decrease rebalance with migration to an owner absent from the map does not NPE. */
@@ -62,7 +65,8 @@ public class RocketMQSourceEnumeratorLoadBalanceRegressionTest
 
         calculateSplitAssignment(e, splitChangeResult(splits(), splits(decreaseSplit(q(0)))));
 
-        assertThat(pendingSplits(e)).anyMatch(s -> s.getMessageQueue().equals(q(0)) && !s.getIsIncrease());
+        assertThat(pendingSplits(e))
+                .anyMatch(s -> s.getMessageQueue().equals(q(0)) && !s.getIsIncrease());
     }
 
     /** Fix B: a surviving queue without a reported offset does not NPE (falls back to 0). */
@@ -100,8 +104,10 @@ public class RocketMQSourceEnumeratorLoadBalanceRegressionTest
         assertThat(result.values().stream().mapToInt(Set::size).sum()).isEqualTo(12);
     }
 
-    /** Average owner depends on the running counter at the strategy level; the enumerator's
-     * in-flight guard prevents the overlapping rounds that would otherwise exploit this drift. */
+    /**
+     * Average owner depends on the running counter at the strategy level; the enumerator's
+     * in-flight guard prevents the overlapping rounds that would otherwise exploit this drift.
+     */
     @Test
     public void averageOwnerDependsOnCounterTest() {
         AverageAllocateStrategy avg = new AverageAllocateStrategy();
@@ -142,7 +148,8 @@ public class RocketMQSourceEnumeratorLoadBalanceRegressionTest
     @Test
     public void increaseOnlyIncrementalTest() throws Exception {
         RocketMQSourceEnumerator e = enumerator(2);
-        calculateSplitAssignment(e, splitChangeResult(splits(increaseSplit(q(0)), increaseSplit(q(1))), splits()));
+        calculateSplitAssignment(
+                e, splitChangeResult(splits(increaseSplit(q(0)), increaseSplit(q(1))), splits()));
         assertThat(pendingSplits(e)).hasSize(2);
         assertThat(partitionId(e)).isEqualTo(2);
     }
@@ -153,7 +160,8 @@ public class RocketMQSourceEnumeratorLoadBalanceRegressionTest
         return queue(id);
     }
 
-    private static Map<MessageQueue, Integer> owners(MessageQueue a, int oa, MessageQueue b, int ob) {
+    private static Map<MessageQueue, Integer> owners(
+            MessageQueue a, int oa, MessageQueue b, int ob) {
         Map<MessageQueue, Integer> m = new HashMap<>();
         m.put(a, oa);
         m.put(b, ob);
@@ -166,7 +174,8 @@ public class RocketMQSourceEnumeratorLoadBalanceRegressionTest
         return m;
     }
 
-    private static Map<MessageQueue, Long> offsets(MessageQueue a, long oa, MessageQueue b, long ob) {
+    private static Map<MessageQueue, Long> offsets(
+            MessageQueue a, long oa, MessageQueue b, long ob) {
         Map<MessageQueue, Long> m = offsets(a, oa);
         m.put(b, ob);
         return m;

@@ -58,11 +58,11 @@ import static org.mockito.Mockito.verify;
  * coordinator spin forever on the non-interruptible lock, so the unlock callback and every
  * checkpoint/savepoint snapshot were stuck behind it.
  *
- * <p>These tests drive the real enumerator with the Flink {@code callAsync} threading contract:
- * the initializer callable runs on a worker thread, while the completion handler, reader source
- * events and {@code snapshotState} all run on the same single coordinator thread. Every
- * coordinator-side step is bounded by a timeout, so a reintroduced cross-thread lock fails the
- * test instead of hanging it.
+ * <p>These tests drive the real enumerator with the Flink {@code callAsync} threading contract: the
+ * initializer callable runs on a worker thread, while the completion handler, reader source events
+ * and {@code snapshotState} all run on the same single coordinator thread. Every coordinator-side
+ * step is bounded by a timeout, so a reintroduced cross-thread lock fails the test instead of
+ * hanging it.
  */
 public class RocketMQSourceEnumeratorSplitInitConcurrencyTest
         extends RocketMQSourceEnumeratorTestBase {
@@ -86,21 +86,29 @@ public class RocketMQSourceEnumeratorSplitInitConcurrencyTest
         RocketMQSourceEnumerator e = restoredEnumerator(starting);
 
         Future<Object> initialized =
-                worker.submit(() -> initializeSourceSplits(e, sourceChangeResult(queues(Q0, Q1), queues())));
+                worker.submit(
+                        () ->
+                                initializeSourceSplits(
+                                        e, sourceChangeResult(queues(Q0, Q1), queues())));
         assertThat(starting.started.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
 
         // Coordinator handles the restored reader's report while the initializer holds in offset
         // resolution; before the fix this spun forever on the split lock held by the worker.
-        coordinator.submit(() -> e.handleSourceEvent(0, initAssignEvent(Q0, Q1)))
+        coordinator
+                .submit(() -> e.handleSourceEvent(0, initAssignEvent(Q0, Q1)))
                 .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         assertThat(initTask(e)[0]).isTrue();
 
         starting.release.countDown();
         Object result = initialized.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        coordinator.submit(() -> handleSplitChangesUnchecked(e, result, null))
+        coordinator
+                .submit(() -> handleSplitChangesUnchecked(e, result, null))
                 .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
-        assertThat(coordinator.submit(() -> e.snapshotState(1L)).get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+        assertThat(
+                        coordinator
+                                .submit(() -> e.snapshotState(1L))
+                                .get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
                 .isNotNull();
         assertThat(allocatedSet(e)).contains(Q0, Q1);
     }
@@ -114,39 +122,47 @@ public class RocketMQSourceEnumeratorSplitInitConcurrencyTest
 
         Object changeResult = sourceChangeResult(queues(Q0, Q1), queues());
         Throwable workerError =
-                worker.submit(() -> {
-                            try {
-                                initializeSourceSplits(e, changeResult);
-                                return null;
-                            } catch (RuntimeException ex) {
-                                return ex;
-                            }
-                        })
+                worker.submit(
+                                () -> {
+                                    try {
+                                        initializeSourceSplits(e, changeResult);
+                                        return null;
+                                    } catch (RuntimeException ex) {
+                                        return ex;
+                                    }
+                                })
                         .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         assertThat(workerError).isNotNull();
 
         // callAsync delivers (null, throwable): the round fails but must not leak a lock/guard.
         Throwable handlerError =
-                coordinator.submit(() -> {
-                            try {
-                                handleSplitChanges(e, null, workerError);
-                                return null;
-                            } catch (RuntimeException ex) {
-                                return ex;
-                            }
-                        })
+                coordinator
+                        .submit(
+                                () -> {
+                                    try {
+                                        handleSplitChanges(e, null, workerError);
+                                        return null;
+                                    } catch (RuntimeException ex) {
+                                        return ex;
+                                    }
+                                })
                         .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         assertThat(handlerError).isInstanceOf(FlinkRuntimeException.class);
         assertThat(splitInitInFlight(e)).isFalse();
 
-        coordinator.submit(() -> e.handleSourceEvent(0, initAssignEvent(Q0, Q1)))
+        coordinator
+                .submit(() -> e.handleSourceEvent(0, initAssignEvent(Q0, Q1)))
                 .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        assertThat(coordinator.submit(() -> e.snapshotState(1L)).get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+        assertThat(
+                        coordinator
+                                .submit(() -> e.snapshotState(1L))
+                                .get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
                 .isNotNull();
 
         starting.fail = false;
         Object retry = initializeSourceSplits(e, sourceChangeResult(queues(Q0, Q1), queues()));
-        coordinator.submit(() -> handleSplitChangesUnchecked(e, retry, null))
+        coordinator
+                .submit(() -> handleSplitChangesUnchecked(e, retry, null))
                 .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         assertThat(allocatedSet(e)).contains(Q0, Q1);
     }
@@ -157,12 +173,17 @@ public class RocketMQSourceEnumeratorSplitInitConcurrencyTest
         starting.release.countDown();
         RocketMQSourceEnumerator e = restoredEnumerator(starting);
 
-        coordinator.submit(() -> e.handleSourceEvent(0, initAssignEvent(Q0, Q1)))
+        coordinator
+                .submit(() -> e.handleSourceEvent(0, initAssignEvent(Q0, Q1)))
                 .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         Object result = initializeSourceSplits(e, sourceChangeResult(queues(Q0, Q1), queues()));
-        coordinator.submit(() -> handleSplitChangesUnchecked(e, result, null))
+        coordinator
+                .submit(() -> handleSplitChangesUnchecked(e, result, null))
                 .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        assertThat(coordinator.submit(() -> e.snapshotState(1L)).get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+        assertThat(
+                        coordinator
+                                .submit(() -> e.snapshotState(1L))
+                                .get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
                 .isNotNull();
     }
 
@@ -175,7 +196,8 @@ public class RocketMQSourceEnumeratorSplitInitConcurrencyTest
         RocketMQSourceEnumerator e = withRestoredAssignment(starting, context, queues());
 
         RocketMQSourceEnumerator.ServiceDiscoveryResult discovery =
-                new RocketMQSourceEnumerator.ServiceDiscoveryResult(queues(Q0, Q1), Collections.emptySet());
+                new RocketMQSourceEnumerator.ServiceDiscoveryResult(
+                        queues(Q0, Q1), Collections.emptySet());
         handleSourceQueueChange(e, discovery);
         handleSourceQueueChange(e, discovery);
         // The second round must be skipped while the first callback has not been applied.
