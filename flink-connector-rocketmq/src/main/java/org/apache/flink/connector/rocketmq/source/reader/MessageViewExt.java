@@ -59,6 +59,8 @@ public class MessageViewExt implements MessageView {
 
     private final long ingestionTime;
 
+    private final long storeTimestamp;
+
     private final Map<String, String> properties;
 
     public MessageViewExt(MessageExt messageExt) {
@@ -77,6 +79,7 @@ public class MessageViewExt implements MessageView {
         this.deliveryAttempt = messageExt.getReconsumeTimes();
         this.eventTime = messageExt.getBornTimestamp();
         this.ingestionTime = System.currentTimeMillis();
+        this.storeTimestamp = messageExt.getStoreTimestamp();
         this.properties = messageExt.getProperties();
     }
 
@@ -141,6 +144,11 @@ public class MessageViewExt implements MessageView {
     }
 
     @Override
+    public long getStoreTimestamp() {
+        return storeTimestamp;
+    }
+
+    @Override
     public Map<String, String> getProperties() {
         return properties;
     }
@@ -174,6 +182,8 @@ public class MessageViewExt implements MessageView {
                 + eventTime
                 + ", ingestionTime="
                 + ingestionTime
+                + ", storeTimestamp="
+                + storeTimestamp
                 + '}';
     }
 }

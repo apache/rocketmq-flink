@@ -109,6 +109,14 @@ public interface MessageView {
     long getIngestionTime();
 
     /**
+     * Get the store timestamp of the message, which is the time that the message was persisted by
+     * the broker.
+     *
+     * @return the store timestamp in milliseconds
+     */
+    long getStoreTimestamp();
+
+    /**
      * Get the properties of the message, which are set by the producer.
      *
      * @return the message properties
