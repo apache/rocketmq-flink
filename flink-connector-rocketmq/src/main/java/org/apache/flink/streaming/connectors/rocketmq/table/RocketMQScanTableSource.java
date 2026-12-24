@@ -260,7 +260,9 @@ public class RocketMQScanTableSource implements ScanTableSource, SupportsReading
                     }
                 }),
         BROKER_NAME(
-                "broker_name", DataTypes.STRING().nullable(), m -> readString(m, "__broker_name__")),
+                "broker_name",
+                DataTypes.STRING().nullable(),
+                m -> readString(m, "__broker_name__")),
         QUEUE_ID("queue_id", DataTypes.INT().nullable(), m -> readInt(m, "__queue_id__")),
         QUEUE_OFFSET(
                 "queue_offset",

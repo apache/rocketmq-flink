@@ -89,7 +89,8 @@ public class RocketMQRowDeserializationSchema implements RocketMQDeserialization
         bytesMessage.setProperty("__queue_id__", String.valueOf(message.getQueueId()));
         bytesMessage.setProperty("__queue_offset__", String.valueOf(message.getQueueOffset()));
         bytesMessage.setProperty("__msg_id__", message.getMessageId());
-        bytesMessage.setProperty("__store_timestamp__", String.valueOf(message.getStoreTimestamp()));
+        bytesMessage.setProperty(
+                "__store_timestamp__", String.valueOf(message.getStoreTimestamp()));
         bytesMessage.setProperty("__born_timestamp__", String.valueOf(message.getEventTime()));
         if (message.getKeys() != null) {
             bytesMessage.setProperty("__keys__", String.join(" ", message.getKeys()));

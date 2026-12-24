@@ -86,7 +86,8 @@ class RocketMQScanTableSourceMetadataTest {
 
         RowData row = deserializeWithAllMetadata(messageExt);
 
-        assertThat(row.getArity()).isEqualTo(1 + RocketMQScanTableSource.ReadableMetadata.values().length);
+        assertThat(row.getArity())
+                .isEqualTo(1 + RocketMQScanTableSource.ReadableMetadata.values().length);
         assertThat(row.getString(0)).isEqualTo(StringData.fromString("body"));
         assertThat(row.getString(1)).isEqualTo(StringData.fromString("test-topic"));
         assertThat(row.getString(2)).isEqualTo(StringData.fromString("broker-a"));
