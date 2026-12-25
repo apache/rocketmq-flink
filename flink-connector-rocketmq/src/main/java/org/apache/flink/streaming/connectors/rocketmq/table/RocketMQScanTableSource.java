@@ -258,7 +258,27 @@ public class RocketMQScanTableSource implements ScanTableSource, SupportsReading
                         return StringData.fromString(
                                 String.valueOf(message.getProperty("__topic__")));
                     }
-                });
+                }),
+        BROKER_NAME(
+                "broker_name",
+                DataTypes.STRING().nullable(),
+                m -> readString(m, "__broker_name__")),
+        QUEUE_ID("queue_id", DataTypes.INT().nullable(), m -> readInt(m, "__queue_id__")),
+        QUEUE_OFFSET(
+                "queue_offset",
+                DataTypes.BIGINT().nullable(),
+                m -> readLong(m, "__queue_offset__")),
+        MSG_ID("msg_id", DataTypes.STRING().nullable(), m -> readString(m, "__msg_id__")),
+        STORE_TIMESTAMP(
+                "store_timestamp",
+                DataTypes.BIGINT().nullable(),
+                m -> readLong(m, "__store_timestamp__")),
+        BORN_TIMESTAMP(
+                "born_timestamp",
+                DataTypes.BIGINT().nullable(),
+                m -> readLong(m, "__born_timestamp__")),
+        KEYS("keys", DataTypes.STRING().nullable(), m -> readString(m, "__keys__")),
+        TAGS("tags", DataTypes.STRING().nullable(), m -> readString(m, "__tags__"));
 
         final String key;
 
@@ -270,6 +290,21 @@ public class RocketMQScanTableSource implements ScanTableSource, SupportsReading
             this.key = key;
             this.dataType = dataType;
             this.converter = converter;
+        }
+
+        private static StringData readString(BytesMessage message, String property) {
+            final Object value = message.getProperty(property);
+            return value == null ? null : StringData.fromString((String) value);
+        }
+
+        private static Long readLong(BytesMessage message, String property) {
+            final Object value = message.getProperty(property);
+            return value == null ? null : Long.valueOf((String) value);
+        }
+
+        private static Integer readInt(BytesMessage message, String property) {
+            final Object value = message.getProperty(property);
+            return value == null ? null : Integer.valueOf((String) value);
         }
     }
 }
