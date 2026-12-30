@@ -28,7 +28,6 @@ import org.apache.flink.connector.base.source.reader.SingleThreadMultiplexSource
 import org.apache.flink.connector.base.source.reader.splitreader.SplitReader;
 import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
 import org.apache.flink.connector.rocketmq.common.event.SourceCheckEvent;
-import org.apache.flink.connector.rocketmq.common.event.SourceDetectEvent;
 import org.apache.flink.connector.rocketmq.common.event.SourceInitAssignEvent;
 import org.apache.flink.connector.rocketmq.common.event.SourceReportOffsetEvent;
 import org.apache.flink.connector.rocketmq.source.RocketMQSourceOptions;
@@ -44,7 +43,6 @@ import org.slf4j.LoggerFactory;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -88,6 +86,14 @@ public class RocketMQSourceReader<T>
     }
 
     @Override
+    public void start() {
+        // Flink restores the reader's split state before start, even if the fetcher has not run.
+        SourceInitAssignEvent event = new SourceInitAssignEvent();
+        event.setSplits(super.snapshotState(0L));
+        context.sendSourceEventToCoordinator(event);
+    }
+
+    @Override
     protected void onSplitFinished(Map<String, RocketMQSourceSplitState> finishedSplitIds) {
         finishedSplitIds.forEach(
                 (ignored, splitState) -> {
@@ -101,6 +107,7 @@ public class RocketMQSourceReader<T>
     @Override
     public List<RocketMQSourceSplit> snapshotState(long checkpointId) {
         List<RocketMQSourceSplit> splits = super.snapshotState(checkpointId);
+        splits.forEach(this::reportOffset);
         if (!commitOffsetsOnCheckpoint) {
             return splits;
         }
@@ -149,47 +156,24 @@ public class RocketMQSourceReader<T>
 
     @Override
     protected RocketMQSourceSplit toSplitType(String splitId, RocketMQSourceSplitState splitState) {
-        // Report checkpoint progress.
-        SourceReportOffsetEvent sourceEvent = new SourceReportOffsetEvent();
-        sourceEvent.setBroker(splitState.getBrokerName());
-        sourceEvent.setTopic(splitState.getTopic());
-        sourceEvent.setQueueId(splitState.getQueueId());
-        sourceEvent.setCheckpoint(splitState.getCurrentOffset());
-        context.sendSourceEventToCoordinator(sourceEvent);
-        LOG.info("Report checkpoint progress: {}", sourceEvent);
         return splitState.getSourceSplit();
+    }
+
+    private void reportOffset(RocketMQSourceSplit split) {
+        SourceReportOffsetEvent event = new SourceReportOffsetEvent();
+        event.setBroker(split.getBrokerName());
+        event.setTopic(split.getTopic());
+        event.setQueueId(split.getQueueId());
+        event.setCheckpoint(split.getStartingOffset());
+        context.sendSourceEventToCoordinator(event);
+        LOG.info("Report checkpoint progress: {}", event);
     }
 
     @Override
     public void handleSourceEvents(SourceEvent sourceEvent) {
-        if (sourceEvent instanceof SourceDetectEvent) {
-            handleSourceDetectEvent();
-        } else if (sourceEvent instanceof SourceCheckEvent) {
+        if (sourceEvent instanceof SourceCheckEvent) {
             handleSourceCheckEvent((SourceCheckEvent) sourceEvent);
         }
-    }
-
-    // ------------------------
-    private void handleSourceDetectEvent() {
-        SourceInitAssignEvent sourceEvent1 = new SourceInitAssignEvent();
-        List<RocketMQSourceSplit> splits = new LinkedList<>();
-        ConcurrentMap<MessageQueue, Tuple2<Long, Long>> currentOffsetTable =
-                reader.getCurrentOffsetTable();
-
-        if (!currentOffsetTable.isEmpty()) {
-            for (Map.Entry<MessageQueue, Tuple2<Long, Long>> entry :
-                    currentOffsetTable.entrySet()) {
-                MessageQueue messageQueue = entry.getKey();
-                Long startOffset = entry.getValue().f0;
-                Long stopOffset = entry.getValue().f1;
-                RocketMQSourceSplit split =
-                        new RocketMQSourceSplit(messageQueue, startOffset, stopOffset);
-                splits.add(split);
-            }
-        }
-        sourceEvent1.setSplits(splits);
-        context.sendSourceEventToCoordinator(sourceEvent1);
-        reader.setInitFinish(true);
     }
 
     private void handleSourceCheckEvent(SourceCheckEvent sourceEvent) {
@@ -221,17 +205,24 @@ public class RocketMQSourceReader<T>
             reader.handleSplitsChanges(increase);
         }
         if (!decreaseSet.isEmpty()) {
-            SplitsAddition<RocketMQSourceSplit> decrease;
-            decrease =
+            // Decreased queues are absent from checkMap by definition; finish them at the
+            // reader's own recorded offset instead of dereferencing a null entry.
+            SplitsAddition<RocketMQSourceSplit> decrease =
                     new SplitsAddition<>(
                             decreaseSet.stream()
                                     .map(
-                                            mq ->
-                                                    new RocketMQSourceSplit(
-                                                            mq,
-                                                            checkMap.get(mq).f0,
-                                                            checkMap.get(mq).f1,
-                                                            false))
+                                            mq -> {
+                                                Tuple2<?, ?> offsets =
+                                                        (Tuple2<?, ?>)
+                                                                reader.getCurrentOffsetTable()
+                                                                        .get(mq);
+                                                long offset =
+                                                        offsets != null
+                                                                ? ((Number) offsets.f0).longValue()
+                                                                : 0L;
+                                                return new RocketMQSourceSplit(
+                                                        mq, offset, offset, false);
+                                            })
                                     .collect(Collectors.toList()));
             reader.handleSplitsChanges(decrease);
         }

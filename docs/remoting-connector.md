@@ -95,7 +95,7 @@ Shared by source and sink.
 | `rocketmq.source.group` | String | (none) | Consumer group, required |
 | `rocketmq.source.filter.tag` | String | `*` | Tag filter, `tagA\|\|tagB` for several. Evaluated on the client |
 | `rocketmq.source.filter.sql` | String | (none) | SQL92 filter over message properties. Evaluated on the client with the same `rocketmq-filter` implementation the broker uses, so predicate semantics match server side filtering. An expression that does not compile fails when the reader is built |
-| `rocketmq.source.startup.scan.mode` | String | `latest` | `earliest` / `latest` / `timestamp` / `committed`. Any other value is rejected |
+| `rocketmq.source.startup.scan.mode` | String | `latest` | `earliest` / `latest` / `timestamp` / `committed`. Any other value is rejected. Applies only at initial discovery. Newly discovered queues start at `earliest`; previously revoked queues resume from their saved offset when available |
 | `rocketmq.source.startup.offset.timestamp` | Long | (none) | Startup timestamp; auto-infers `scan.mode=timestamp` |
 | `rocketmq.source.allocate.strategy` | String | `consistent-hash` | Queue-to-subtask allocation strategy |
 | `rocketmq.source.pull.threads.num` | Integer | 20 | Pull thread pool size |
