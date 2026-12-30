@@ -32,6 +32,9 @@ Notes:
 
 - The source consumes with `DefaultLitePullConsumer.assign()`; with checkpointing enabled offsets
   are committed on checkpoint (`rocketmq.source.offset.commit.checkpoint`, default true).
+- Bounded sources discover queues once and signal completion of split assignment after sending splits.
+- If a reappearing queue's saved offset is no longer valid, the source logs a warning and starts
+  at the earliest retained offset.
 - On Aliyun commercial 5.x instances the admin route lookup is not available; the source falls
   back to consumer-side offset lookup automatically. Topics and groups must be created in the
   console (mqadmin is not supported there).
@@ -95,7 +98,7 @@ Shared by source and sink.
 | `rocketmq.source.group` | String | (none) | Consumer group, required |
 | `rocketmq.source.filter.tag` | String | `*` | Tag filter, `tagA\|\|tagB` for several. Evaluated on the client |
 | `rocketmq.source.filter.sql` | String | (none) | SQL92 filter over message properties. Evaluated on the client with the same `rocketmq-filter` implementation the broker uses, so predicate semantics match server side filtering. An expression that does not compile fails when the reader is built |
-| `rocketmq.source.startup.scan.mode` | String | `latest` | `earliest` / `latest` / `timestamp` / `committed`. Any other value is rejected |
+| `rocketmq.source.startup.scan.mode` | String | `latest` | `earliest` / `latest` / `timestamp` / `committed`. Any other value is rejected. Applies only at initial discovery. Newly discovered queues start at `earliest`; previously revoked queues resume from their saved offset when available |
 | `rocketmq.source.startup.offset.timestamp` | Long | (none) | Startup timestamp; auto-infers `scan.mode=timestamp` |
 | `rocketmq.source.allocate.strategy` | String | `consistent-hash` | Queue-to-subtask allocation strategy |
 | `rocketmq.source.pull.threads.num` | Integer | 20 | Pull thread pool size |

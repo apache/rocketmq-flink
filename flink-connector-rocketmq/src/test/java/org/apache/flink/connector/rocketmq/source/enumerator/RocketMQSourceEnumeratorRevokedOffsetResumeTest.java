@@ -106,6 +106,22 @@ public class RocketMQSourceEnumeratorRevokedOffsetResumeTest
                 .isEqualTo(0L);
     }
 
+    @Test
+    public void outOfRangeRevokedOffsetsResumeAtEarliestRetainedOffsetTest() throws Exception {
+        RocketMQSourceEnumerator e = enumeratorWithOffsets(20L, 100L);
+        MessageQueue expiredQueue = queue(0);
+        MessageQueue recreatedQueue = queue(1);
+        revokedQueueOffsets(e).put(expiredQueue, 17L);
+        revokedQueueOffsets(e).put(recreatedQueue, 101L);
+
+        Object change = initializeAndApply(e, queues(expiredQueue, recreatedQueue), queues());
+
+        assertThat(splitsOf(change, "increaseSet"))
+                .hasSize(2)
+                .allMatch(split -> split.getStartingOffset() == 20L);
+        assertThat(revokedQueueOffsets(e)).isEmpty();
+    }
+
     private static RocketMQSourceEnumerator enumeratorWithOffsets(long minOffset, long maxOffset)
             throws Exception {
         InnerConsumer consumer = mock(InnerConsumer.class);

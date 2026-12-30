@@ -29,14 +29,16 @@ import org.apache.flink.api.connector.source.SplitsAssignment;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.rocketmq.common.event.SourceCheckEvent;
-import org.apache.flink.connector.rocketmq.common.event.SourceDetectEvent;
 import org.apache.flink.connector.rocketmq.common.event.SourceInitAssignEvent;
 import org.apache.flink.connector.rocketmq.common.event.SourceReportOffsetEvent;
 import org.apache.flink.connector.rocketmq.source.InnerConsumer;
 import org.apache.flink.connector.rocketmq.source.InnerConsumerImpl;
 import org.apache.flink.connector.rocketmq.source.RocketMQSourceOptions;
+import org.apache.flink.connector.rocketmq.source.enumerator.RocketMQSourceEnumState.QueueState;
+import org.apache.flink.connector.rocketmq.source.enumerator.RocketMQSourceEnumState.QueueStatus;
 import org.apache.flink.connector.rocketmq.source.enumerator.allocate.AllocateStrategy;
 import org.apache.flink.connector.rocketmq.source.enumerator.allocate.AllocateStrategyFactory;
+import org.apache.flink.connector.rocketmq.source.enumerator.allocate.AverageAllocateStrategy;
 import org.apache.flink.connector.rocketmq.source.enumerator.offset.OffsetsSelector;
 import org.apache.flink.connector.rocketmq.source.split.RocketMQSourceSplit;
 import org.apache.flink.util.FlinkRuntimeException;
@@ -50,6 +52,7 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -85,11 +88,13 @@ public class RocketMQSourceEnumerator
 
     // Last checkpointed offsets of revoked queues, retained so a queue that reappears (broker
     // rolling restart, scale-down then scale-up) resumes from checkpointed progress instead of
-    // the configured starting selector. Coordinator-local; lost on failover, where the selector
-    // applies again.
+    // the configured starting selector.
     private final Map<MessageQueue, Long> revokedQueueOffsets;
 
     private boolean[] initTask;
+    private int remainingReaderReports;
+    private RocketMQSourceEnumState restoringState;
+    private ServiceDiscoveryResult deferredDiscovery;
 
     // Enumerator state is confined to the coordinator thread. The async split initializer
     // only resolves offsets and builds splits; the state changes are applied by
@@ -110,6 +115,10 @@ public class RocketMQSourceEnumerator
     // Coordinator-thread only: guards against dispatching a new split initialization round
     // while the previous round's callback has not been applied yet.
     private boolean splitInitInFlight;
+    // Coordinator-thread only: once the first discovery round has been applied, queues that
+    // appear later are initialized with earliest instead of the startup selector.
+    private boolean initialDiscoveryFinished;
+    private boolean boundedDiscoveryFinished;
     private ScheduledExecutorService scheduledExecutorService;
 
     public RocketMQSourceEnumerator(
@@ -135,6 +144,41 @@ public class RocketMQSourceEnumerator
             Configuration configuration,
             SplitEnumeratorContext<RocketMQSourceSplit> context,
             Set<MessageQueue> currentSplitAssignment) {
+        this(
+                startingOffsetsSelector,
+                stoppingOffsetsSelector,
+                boundedness,
+                configuration,
+                context,
+                new RocketMQSourceEnumState(currentSplitAssignment),
+                !currentSplitAssignment.isEmpty());
+    }
+
+    public RocketMQSourceEnumerator(
+            OffsetsSelector startingOffsetsSelector,
+            OffsetsSelector stoppingOffsetsSelector,
+            Boundedness boundedness,
+            Configuration configuration,
+            SplitEnumeratorContext<RocketMQSourceSplit> context,
+            RocketMQSourceEnumState checkpoint) {
+        this(
+                startingOffsetsSelector,
+                stoppingOffsetsSelector,
+                boundedness,
+                configuration,
+                context,
+                checkpoint,
+                true);
+    }
+
+    private RocketMQSourceEnumerator(
+            OffsetsSelector startingOffsetsSelector,
+            OffsetsSelector stoppingOffsetsSelector,
+            Boundedness boundedness,
+            Configuration configuration,
+            SplitEnumeratorContext<RocketMQSourceSplit> context,
+            RocketMQSourceEnumState checkpoint,
+            boolean restoring) {
         this.configuration = configuration;
         this.context = context;
         this.boundedness = boundedness;
@@ -147,10 +191,7 @@ public class RocketMQSourceEnumerator
         this.allocatedSet = new ConcurrentHashMap<>();
         this.assignedMap = new ConcurrentHashMap<>();
         this.allocateStrategy =
-                AllocateStrategyFactory.getStrategy(
-                        configuration,
-                        context,
-                        new RocketMQSourceEnumState(currentSplitAssignment));
+                AllocateStrategyFactory.getStrategy(configuration, context, checkpoint);
 
         // For rocketmq setting
         this.groupId = configuration.get(RocketMQSourceOptions.CONSUMER_GROUP);
@@ -160,13 +201,33 @@ public class RocketMQSourceEnumerator
                 configuration.get(RocketMQSourceOptions.PARTITION_DISCOVERY_INTERVAL_MS);
         this.scheduledExecutorService = Executors.newSingleThreadScheduledExecutor();
 
-        // Initialize the task status
-        log.info(
-                "Starting the RocketMQSourceEnumerator with current split assignment: {}",
-                currentSplitAssignment);
-        if (!currentSplitAssignment.isEmpty()) {
-            this.initTask = new boolean[context.currentParallelism()];
+        if (restoring) {
+            restoreFromCheckpoint(checkpoint);
         }
+    }
+
+    private void restoreFromCheckpoint(RocketMQSourceEnumState checkpoint) {
+        initialDiscoveryFinished =
+                checkpoint.isInitialDiscoveryFinished() || !checkpoint.getQueues().isEmpty();
+        checkpoint
+                .getQueues()
+                .forEach(
+                        (queue, state) -> {
+                            if (state.getStatus() == QueueStatus.REVOKED) {
+                                revokedQueueOffsets.put(queue, state.getResumeOffset());
+                            }
+                        });
+        if (AllocateStrategyFactory.STRATEGY_NAME_AVERAGE.equals(
+                allocateStrategy.getStrategyName())) {
+            int cursor = checkpoint.getAllocationCursor();
+            partitionId =
+                    cursor == RocketMQSourceEnumState.NO_ALLOCATION_CURSOR
+                            ? checkpoint.getQueues().size() - revokedQueueOffsets.size()
+                            : cursor;
+        }
+        restoringState = checkpoint;
+        remainingReaderReports = context.currentParallelism();
+        initTask = new boolean[remainingReaderReports];
     }
 
     @Override
@@ -176,7 +237,7 @@ public class RocketMQSourceEnumerator
         scheduledExecutorService.scheduleAtFixedRate(
                 this::notifyAssignResult, 30 * 1000, 30 * 1000, TimeUnit.MILLISECONDS);
 
-        if (partitionDiscoveryIntervalMs > 0) {
+        if (partitionDiscoveryIntervalMs > 0 && boundedness != Boundedness.BOUNDED) {
             log.info(
                     "Starting the RocketMQSourceEnumerator for consumer group {} "
                             + "with partition discovery interval of {} ms.",
@@ -227,18 +288,37 @@ public class RocketMQSourceEnumerator
                 "Adding reader {} to RocketMQSourceEnumerator for consumer group {}.",
                 subtaskId,
                 groupId);
-        sendSplitChangesToRemote(Collections.singleton(subtaskId));
-        if (this.boundedness == Boundedness.BOUNDED) {
-            // for RocketMQ bounded source,
-            // send this signal to ensure the task can end after all the splits assigned are
-            // completed.
-            context.signalNoMoreSplits(subtaskId);
+        if (remainingReaderReports > 0
+                || (boundedness == Boundedness.BOUNDED && !boundedDiscoveryFinished)) {
+            return;
         }
+        sendSplitChangesToRemote(Collections.singleton(subtaskId));
     }
 
     @Override
     public RocketMQSourceEnumState snapshotState(long checkpointId) {
-        return new RocketMQSourceEnumState(allocatedSet.keySet());
+        if (restoringState != null) {
+            // Do not replace the complete table with only the readers that have replied so far.
+            return restoringState;
+        }
+        Map<MessageQueue, QueueState> queues = new HashMap<>();
+        revokedQueueOffsets.forEach(
+                (queue, offset) -> queues.put(queue, QueueState.revoked(offset)));
+        allocatedSet.keySet().forEach(queue -> queues.put(queue, QueueState.assigned()));
+        pendingAdditions()
+                .forEach(
+                        (queue, split) ->
+                                queues.put(
+                                        queue,
+                                        QueueState.pending(
+                                                split.getStartingOffset(),
+                                                split.getStoppingOffset())));
+        int cursor =
+                AllocateStrategyFactory.STRATEGY_NAME_AVERAGE.equals(
+                                allocateStrategy.getStrategyName())
+                        ? partitionId
+                        : RocketMQSourceEnumState.NO_ALLOCATION_CURSOR;
+        return new RocketMQSourceEnumState(queues, initialDiscoveryFinished, cursor);
     }
 
     @Override
@@ -265,20 +345,6 @@ public class RocketMQSourceEnumerator
     // ----------------- private methods -------------------
 
     private ServiceDiscoveryResult requestServiceDiscovery() {
-        // Ensure all subtasks have been initialized
-        try {
-            if (initTask != null) {
-                for (int i = 0; i < context.currentParallelism(); i++) {
-                    if (!initTask[i]) {
-                        context.sendEventToSourceReader(i, new SourceDetectEvent());
-                    }
-                }
-            }
-        } catch (Exception e) {
-            log.error("init request resend error, please check task has started");
-            return null;
-        }
-
         Set<String> topicSet =
                 new HashSet<>(
                         Arrays.asList(
@@ -318,19 +384,34 @@ public class RocketMQSourceEnumerator
         if (t != null) {
             throw new FlinkRuntimeException("Failed to handle source splits change due to ", t);
         }
+        if (boundedDiscoveryFinished) {
+            return;
+        }
+        if (boundedness == Boundedness.BOUNDED
+                && (discoveryResult == null || !discoveryResult.failedTopics.isEmpty())) {
+            throw new FlinkRuntimeException(
+                    "Unable to discover all queues for the bounded RocketMQ source");
+        }
         if (discoveryResult == null) {
             return;
         }
+        if (remainingReaderReports > 0) {
+            deferredDiscovery = discoveryResult;
+            return;
+        }
         Set<MessageQueue> latestSet = discoveryResult.queues;
-        if (latestSet.isEmpty() && !allocatedSet.isEmpty()) {
+        Set<MessageQueue> pendingQueues = pendingQueues();
+        if (latestSet.isEmpty() && (!allocatedSet.isEmpty() || !pendingQueues.isEmpty())) {
             // An empty discovery result while queues are allocated is indistinguishable from
             // "every route fetch failed" and almost never a real route deletion; treating it
             // as a decrease would revoke the whole assignment. Real deletions surface again
             // on later rounds and are handled together with the rest of the change result.
             log.warn(
-                    "Partition discovery returned an empty queue set while {} queues are allocated;"
-                            + " keeping the current assignment for this round.",
-                    allocatedSet.size());
+                    "Partition discovery returned an empty queue set while {} queues are allocated"
+                            + " and {} pending; keeping the current assignment for this round.",
+                    allocatedSet.size(),
+                    pendingQueues.size());
+            finishBoundedDiscovery();
             return;
         }
 
@@ -338,6 +419,7 @@ public class RocketMQSourceEnumerator
                 getSourceChangeResult(latestSet, discoveryResult.failedTopics);
         if (sourceChangeResult.isEmpty()) {
             log.debug("Skip handle source allocated due to not queue change");
+            finishBoundedDiscovery();
             return;
         }
 
@@ -346,24 +428,30 @@ public class RocketMQSourceEnumerator
             return;
         }
         splitInitInFlight = true;
+        final boolean initialDiscoveryDone = initialDiscoveryFinished;
         context.callAsync(
-                () -> initializeSourceSplits(sourceChangeResult), this::handleSplitChanges);
+                () -> initializeSourceSplits(sourceChangeResult, initialDiscoveryDone),
+                this::handleSplitChanges);
+    }
+
+    private void finishBoundedDiscovery() {
+        if (boundedness == Boundedness.BOUNDED) {
+            boundedDiscoveryFinished = true;
+            sendSplitChangesToRemote(context.registeredReaders().keySet());
+        }
     }
 
     // Runs on the callAsync worker thread: resolves offsets and builds splits only, without
     // mutating enumerator state. The state changes are applied by handleSplitChanges on the
     // coordinator thread.
-    private SourceSplitChangeResult initializeSourceSplits(SourceChangeResult sourceChangeResult) {
+    private SourceSplitChangeResult initializeSourceSplits(
+            SourceChangeResult sourceChangeResult, boolean initialDiscoveryDone) {
         Set<MessageQueue> increaseSet = sourceChangeResult.getIncreaseSet();
         Set<MessageQueue> decreaseSet = sourceChangeResult.getDecreaseSet();
 
         OffsetsSelector.MessageQueueOffsetsRetriever offsetsRetriever =
                 new InnerConsumerImpl.RemotingOffsetsRetrieverImpl(consumer);
 
-        // A reappearing queue resumes from its last checkpointed offset, the same rule the
-        // migration path applies to surviving queues; re-resolving with the configured
-        // selector (e.g. EARLIEST) would replay the whole queue. Only genuinely new queues
-        // go through the selector.
         Map<MessageQueue, Long> increaseStartingOffsets = new HashMap<>();
         Set<MessageQueue> unseenQueues = new HashSet<>();
         for (MessageQueue mq : increaseSet) {
@@ -374,14 +462,37 @@ public class RocketMQSourceEnumerator
                 unseenQueues.add(mq);
             }
         }
+        if (!increaseStartingOffsets.isEmpty()) {
+            Map<MessageQueue, Long> earliest =
+                    offsetsRetriever.minOffsets(increaseStartingOffsets.keySet());
+            Map<MessageQueue, Long> latest =
+                    offsetsRetriever.maxOffsets(increaseStartingOffsets.keySet());
+            increaseStartingOffsets.replaceAll(
+                    (queue, savedOffset) -> {
+                        long min = earliest.get(queue);
+                        long max = latest.get(queue);
+                        if (savedOffset < min || savedOffset > max) {
+                            log.warn(
+                                    "Revoked queue {} offset {} is outside [{}, {}]; resuming from earliest retained offset {}",
+                                    queue,
+                                    savedOffset,
+                                    min,
+                                    max,
+                                    min);
+                            return min;
+                        }
+                        return savedOffset;
+                    });
+        }
+        // Queues that appear after the initial discovery start at earliest regardless of the
+        // startup selector: with latest they would start at the tail and skip everything
+        // produced during scale-out, matching Kafka/MQTT semantics.
+        OffsetsSelector newQueueSelector =
+                initialDiscoveryDone ? OffsetsSelector.earliest() : startingOffsetsSelector;
         increaseStartingOffsets.putAll(
-                startingOffsetsSelector.getMessageQueueOffsets(unseenQueues, offsetsRetriever));
+                newQueueSelector.getMessageQueueOffsets(unseenQueues, offsetsRetriever));
         Map<MessageQueue, Long> increaseStoppingOffsets =
                 stoppingOffsetsSelector.getMessageQueueOffsets(increaseSet, offsetsRetriever);
-        Map<MessageQueue, Long> decreaseStoppingOffsets =
-                stoppingOffsetsSelector.getMessageQueueOffsets(decreaseSet, offsetsRetriever);
-        Map<MessageQueue, Long> decreaseStartingOffsets =
-                startingOffsetsSelector.getMessageQueueOffsets(decreaseSet, offsetsRetriever);
 
         Set<RocketMQSourceSplit> increaseSplitSet =
                 increaseSet.stream()
@@ -400,12 +511,8 @@ public class RocketMQSourceEnumerator
                 decreaseSet.stream()
                         .map(
                                 mq -> {
-                                    long startingOffset = decreaseStartingOffsets.get(mq);
-                                    long stoppingOffset =
-                                            decreaseStoppingOffsets.getOrDefault(
-                                                    mq, RocketMQSourceSplit.NO_STOPPING_OFFSET);
-                                    return new RocketMQSourceSplit(
-                                            mq, startingOffset, stoppingOffset, false);
+                                    long offset = checkedOffsets.getOrDefault(mq, 0L);
+                                    return new RocketMQSourceSplit(mq, offset, offset, false);
                                 })
                         .collect(Collectors.toSet());
 
@@ -414,8 +521,8 @@ public class RocketMQSourceEnumerator
 
     /**
      * Mark partition splits initialized by {@link
-     * RocketMQSourceEnumerator#initializeSourceSplits(SourceChangeResult)} as pending and try to
-     * assign pending splits to registered readers.
+     * RocketMQSourceEnumerator#initializeSourceSplits(SourceChangeResult, boolean)} as pending and
+     * try to assign pending splits to registered readers.
      *
      * <p>NOTE: This method should only be invoked in the coordinator executor thread.
      *
@@ -443,8 +550,19 @@ public class RocketMQSourceEnumerator
                 if (lastCheckpointedOffset != null && lastCheckpointedOffset >= 0) {
                     revokedQueueOffsets.put(mq, lastCheckpointedOffset);
                 }
+                // A vanished queue may still be pending for an unregistered reader; drop it so
+                // the reader is never handed a split for a queue that no longer exists. Its
+                // initialized offset survives in revokedQueueOffsets for a later re-add.
+                for (Set<RocketMQSourceSplit> pending : pendingSplitAssignmentMap.values()) {
+                    pending.removeIf(s -> s.getMessageQueue().equals(mq));
+                }
+                for (Set<RocketMQSourceSplit> assigned : assignedMap.values()) {
+                    assigned.removeIf(s -> s.getMessageQueue().equals(mq));
+                }
             }
             this.calculateSplitAssignment(sourceSplitChangeResult);
+            this.initialDiscoveryFinished = true;
+            this.boundedDiscoveryFinished = boundedness == Boundedness.BOUNDED;
             this.sendSplitChangesToRemote(context.registeredReaders().keySet());
         } finally {
             splitInitInFlight = false;
@@ -463,7 +581,13 @@ public class RocketMQSourceEnumerator
                 partitionId = 0;
 
                 // Re-load balancing
-                Set<RocketMQSourceSplit> allMQ = new HashSet<>();
+                Map<MessageQueue, RocketMQSourceSplit> allMQ = pendingAdditions();
+                // Recompute all pending additions from one assignment plan, retaining finish
+                // commands.
+                pendingSplitAssignmentMap
+                        .values()
+                        .forEach(splits -> splits.removeIf(RocketMQSourceSplit::getIsIncrease));
+                pendingSplitAssignmentMap.values().removeIf(Set::isEmpty);
                 OffsetsSelector.MessageQueueOffsetsRetriever offsetsRetriever =
                         new InnerConsumerImpl.RemotingOffsetsRetrieverImpl(consumer);
                 Map<MessageQueue, Long> stoppingOffsets =
@@ -475,13 +599,15 @@ public class RocketMQSourceEnumerator
                                 .collect(Collectors.toSet());
 
                 // Calculate all queue
-                allMQ.addAll(sourceSplitChangeResult.increaseSet);
+                sourceSplitChangeResult.increaseSet.forEach(
+                        split -> allMQ.put(split.getMessageQueue(), split));
                 allocatedSet
                         .keySet()
                         .forEach(
                                 mq -> {
                                     if (!delete.contains(mq)) {
-                                        allMQ.add(
+                                        allMQ.put(
+                                                mq,
                                                 new RocketMQSourceSplit(
                                                         mq,
                                                         // A surviving queue normally has a reported
@@ -497,7 +623,7 @@ public class RocketMQSourceEnumerator
                                 });
                 newSourceSplitAllocateMap =
                         this.allocateStrategy.allocate(
-                                allMQ, context.currentParallelism(), partitionId);
+                                allMQ.values(), context.currentParallelism(), partitionId);
 
                 // Update cache
                 assignedMap.clear();
@@ -512,19 +638,23 @@ public class RocketMQSourceEnumerator
                 partitionId = allMQ.size();
             } else {
                 newSourceSplitAllocateMap =
-                        this.allocateStrategy.allocate(
-                                sourceSplitChangeResult.getIncreaseSet(),
-                                context.currentParallelism(),
-                                partitionId);
+                        allocateIncrementally(
+                                sourceSplitChangeResult.getIncreaseSet(), partitionId);
 
                 // Update cache
                 newSourceSplitAllocateMap.forEach(
                         (k, v) ->
                                 v.forEach(
-                                        mq ->
-                                                assignedMap
-                                                        .computeIfAbsent(k, r -> new HashSet<>())
-                                                        .add(mq)));
+                                        mq -> {
+                                            Set<RocketMQSourceSplit> assigned =
+                                                    assignedMap.computeIfAbsent(
+                                                            k, r -> new HashSet<>());
+                                            assigned.removeIf(
+                                                    s ->
+                                                            s.getMessageQueue()
+                                                                    .equals(mq.getMessageQueue()));
+                                            assigned.add(mq);
+                                        }));
                 partitionId += sourceSplitChangeResult.getIncreaseSet().size();
             }
 
@@ -599,12 +729,51 @@ public class RocketMQSourceEnumerator
             }
         }
 
-        for (Map.Entry<Integer, Set<RocketMQSourceSplit>> entry :
-                newSourceSplitAllocateMap.entrySet()) {
-            this.pendingSplitAssignmentMap
-                    .computeIfAbsent(entry.getKey(), r -> new HashSet<>())
-                    .addAll(entry.getValue());
+        enqueueAssignments(newSourceSplitAllocateMap);
+    }
+
+    private Map<Integer, Set<RocketMQSourceSplit>> allocateIncrementally(
+            Collection<RocketMQSourceSplit> splits, int cursor) {
+        int parallelism = context.currentParallelism();
+        if (allocateStrategy instanceof AverageAllocateStrategy && !splits.isEmpty()) {
+            return ((AverageAllocateStrategy) allocateStrategy)
+                    .allocateWithCurrentLoad(splits, parallelism, cursor, assignedMap);
         }
+        return allocateStrategy.allocate(splits, parallelism, cursor);
+    }
+
+    private void enqueueAssignments(Map<Integer, Set<RocketMQSourceSplit>> assignments) {
+        for (Map.Entry<Integer, Set<RocketMQSourceSplit>> entry : assignments.entrySet()) {
+            Set<RocketMQSourceSplit> pending =
+                    this.pendingSplitAssignmentMap.computeIfAbsent(
+                            entry.getKey(), r -> new HashSet<>());
+            for (RocketMQSourceSplit split : entry.getValue()) {
+                // One split per queue: split equality includes offsets, so plain addAll would
+                // accumulate two splits for the same queue if it is ever re-initialized.
+                pending.removeIf(s -> s.getMessageQueue().equals(split.getMessageQueue()));
+                pending.add(split);
+            }
+        }
+    }
+
+    /** Queues whose splits are initialized but not yet handed to a registered reader. */
+    private Set<MessageQueue> pendingQueues() {
+        return pendingAdditions().keySet();
+    }
+
+    private Map<MessageQueue, RocketMQSourceSplit> pendingAdditions() {
+        Map<MessageQueue, RocketMQSourceSplit> additions = new HashMap<>();
+        for (Set<RocketMQSourceSplit> splits : pendingSplitAssignmentMap.values()) {
+            for (RocketMQSourceSplit split : splits) {
+                if (split.getIsIncrease()) {
+                    additions.merge(
+                            split.getMessageQueue(),
+                            split,
+                            (a, b) -> a.getStartingOffset() <= b.getStartingOffset() ? a : b);
+                }
+            }
+        }
+        return additions;
     }
 
     // This method should only be invoked in the coordinator executor thread.
@@ -645,13 +814,8 @@ public class RocketMQSourceEnumerator
             context.assignSplits(new SplitsAssignment<>(incrementalSplit));
         }
 
-        // Sends NoMoreSplitsEvent to the readers if there is no more partition.
-        if (partitionDiscoveryIntervalMs <= 0 && this.boundedness == Boundedness.BOUNDED) {
-            log.info(
-                    "No more rocketmq partition to assign. "
-                            + "Sending NoMoreSplitsEvent to the readers in consumer group {}.",
-                    groupId);
-            pendingReaders.forEach(this.context::signalNoMoreSplits);
+        if (boundedDiscoveryFinished) {
+            pendingReaders.forEach(context::signalNoMoreSplits);
         }
     }
 
@@ -665,20 +829,76 @@ public class RocketMQSourceEnumerator
                     "Received SourceInitAssignEvent from reader {} with {} splits.",
                     taskId,
                     initAssignEvent.getSplits().toString());
-            initAssignEvent
-                    .getSplits()
+            initAssignEvent.getSplits().stream()
+                    .filter(RocketMQSourceSplit::getIsIncrease)
                     .forEach(
                             split -> {
                                 this.assignedMap
                                         .computeIfAbsent(taskId, r -> new HashSet<>())
                                         .add(split);
-                                this.checkedOffsets.put(
-                                        split.getMessageQueue(), split.getStoppingOffset());
-                                this.reflectedQueueToTaskId.put(split.getMessageQueue(), taskId);
-                                this.allocatedSet.put(split.getMessageQueue(), (byte) 1);
+                                // Restored splits carry the checkpointed progress in
+                                // startingOffset; stoppingOffset is -1 for unbounded streams and
+                                // would corrupt later rebalance offsets.
+                                MessageQueue queue = split.getMessageQueue();
+                                this.checkedOffsets.put(queue, split.getStartingOffset());
+                                this.initialDiscoveryFinished = true;
+                                this.revokedQueueOffsets.remove(queue);
+                                this.reflectedQueueToTaskId.put(queue, taskId);
+                                this.allocatedSet.put(queue, (byte) 1);
                             });
         }
         this.initTask[taskId] = true;
+        if (--remainingReaderReports == 0) {
+            finishRestoringAssignments();
+        }
+    }
+
+    private void finishRestoringAssignments() {
+        boolean broadcast =
+                AllocateStrategyFactory.STRATEGY_NAME_BROADCAST.equals(
+                        allocateStrategy.getStrategyName());
+        List<RocketMQSourceSplit> additions = new ArrayList<>();
+        restoringState
+                .getQueues()
+                .forEach(
+                        (queue, state) -> {
+                            if (state.getStatus() == QueueStatus.PENDING
+                                    && (broadcast || !allocatedSet.containsKey(queue))) {
+                                additions.add(
+                                        new RocketMQSourceSplit(
+                                                queue,
+                                                state.getStartingOffset(),
+                                                state.getStoppingOffset()));
+                                checkedOffsets.putIfAbsent(queue, state.getStartingOffset());
+                            }
+                        });
+        restoringState = null;
+        Map<Integer, Set<RocketMQSourceSplit>> reassigned =
+                allocateIncrementally(additions, Math.max(0, partitionId - additions.size()));
+        reassigned.forEach(
+                (reader, splits) -> {
+                    Set<RocketMQSourceSplit> assigned =
+                            assignedMap.computeIfAbsent(reader, r -> new HashSet<>());
+                    if (broadcast) {
+                        // A broadcast queue can be pending for one reader but already restored on
+                        // another.
+                        Set<MessageQueue> owned =
+                                assigned.stream()
+                                        .map(RocketMQSourceSplit::getMessageQueue)
+                                        .collect(Collectors.toSet());
+                        splits.removeIf(split -> owned.contains(split.getMessageQueue()));
+                    }
+                    assigned.addAll(splits);
+                });
+        enqueueAssignments(reassigned);
+        ServiceDiscoveryResult discovery = deferredDiscovery;
+        deferredDiscovery = null;
+        if (discovery != null) {
+            handleSourceQueueChange(discovery, null);
+        }
+        if (boundedness != Boundedness.BOUNDED && !splitInitInFlight) {
+            sendSplitChangesToRemote(context.registeredReaders().keySet());
+        }
     }
 
     private void handleOffsetEvent(int taskId, SourceReportOffsetEvent sourceReportOffsetEvent) {
@@ -702,11 +922,16 @@ public class RocketMQSourceEnumerator
         // access stays single-threaded.
         context.runInCoordinatorThread(
                 () -> {
-                    if (assignedMap.isEmpty()) {
+                    if (remainingReaderReports > 0 || assignedMap.isEmpty()) {
                         return;
                     }
                     for (Map.Entry<Integer, Set<RocketMQSourceSplit>> entry :
                             assignedMap.entrySet()) {
+                        // assignedMap also holds splits pending for readers that have not
+                        // registered yet; sending them an event fails the coordinator.
+                        if (!context.registeredReaders().containsKey(entry.getKey())) {
+                            continue;
+                        }
                         SourceCheckEvent sourceCheckEvent = new SourceCheckEvent();
                         Map<MessageQueue, Tuple2<Long, Long>> assignedMq = new HashMap<>();
 
@@ -790,7 +1015,12 @@ public class RocketMQSourceEnumerator
     @VisibleForTesting
     private SourceChangeResult getSourceChangeResult(
             Set<MessageQueue> latestSet, Set<String> failedTopics) {
-        Set<MessageQueue> currentSet = Collections.unmodifiableSet(this.allocatedSet.keySet());
+        // Discovered-but-unassigned queues keep their first-initialized starting offset;
+        // re-resolving them with the configured selector would advance the start past messages
+        // produced while waiting for a reader to register.
+        Set<MessageQueue> knownQueues = new HashSet<>(this.allocatedSet.keySet());
+        knownQueues.addAll(pendingQueues());
+        Set<MessageQueue> currentSet = Collections.unmodifiableSet(knownQueues);
         Set<MessageQueue> increaseSet = new HashSet<>(latestSet);
         increaseSet.removeAll(currentSet);
         Set<MessageQueue> decreaseSet = new HashSet<>(currentSet);

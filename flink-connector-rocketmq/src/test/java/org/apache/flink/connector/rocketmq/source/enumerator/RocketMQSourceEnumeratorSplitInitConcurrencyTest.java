@@ -52,11 +52,11 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 /**
- * Regression for the split-restoration deadlock (Aone #90240641): the split lock used to be
- * acquired by the async initializer on a worker thread and released by {@code handleSplitChanges}
- * on the coordinator thread. A {@code SourceInitAssignEvent} processed in between made the
- * coordinator spin forever on the non-interruptible lock, so the unlock callback and every
- * checkpoint/savepoint snapshot were stuck behind it.
+ * Regression for the split-restoration deadlock: the split lock used to be acquired by the async
+ * initializer on a worker thread and released by {@code handleSplitChanges} on the coordinator
+ * thread. A {@code SourceInitAssignEvent} processed in between made the coordinator spin forever on
+ * the non-interruptible lock, so the unlock callback and every checkpoint/savepoint snapshot were
+ * stuck behind it.
  *
  * <p>These tests drive the real enumerator with the Flink {@code callAsync} threading contract: the
  * initializer callable runs on a worker thread, while the completion handler, reader source events

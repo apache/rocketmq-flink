@@ -28,7 +28,6 @@ import org.apache.flink.connector.base.source.reader.splitreader.SplitReader;
 import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
 import org.apache.flink.connector.base.source.reader.splitreader.SplitsChange;
 import org.apache.flink.connector.rocketmq.common.config.RocketMQOptions;
-import org.apache.flink.connector.rocketmq.common.event.SourceInitAssignEvent;
 import org.apache.flink.connector.rocketmq.common.filter.Sql92MessageFilter;
 import org.apache.flink.connector.rocketmq.common.lock.SpinLock;
 import org.apache.flink.connector.rocketmq.source.InnerConsumer;
@@ -83,7 +82,6 @@ public class RocketMQSplitReader<T> implements SplitReader<MessageView, RocketMQ
 
     private final InnerConsumer consumer;
     private final Configuration configuration;
-    private final SourceReaderContext sourceReaderContext;
     private final RocketMQDeserializationSchema<T> deserializationSchema;
 
     // These maps need to be concurrent because it will be accessed by both the main thread
@@ -95,7 +93,6 @@ public class RocketMQSplitReader<T> implements SplitReader<MessageView, RocketMQ
     private final RocketMQSourceReaderMetrics rocketmqSourceReaderMetrics;
 
     // Init status : true-finish init; false-not finish init
-    private boolean initFinish;
     private long lastLagRefreshTime;
     private final RocketMQRecordsWithSplitIds<MessageView> recordsWithSplitIds;
     private final SpinLock lock;
@@ -128,12 +125,10 @@ public class RocketMQSplitReader<T> implements SplitReader<MessageView, RocketMQ
             InnerConsumer consumer) {
 
         this.configuration = configuration;
-        this.sourceReaderContext = sourceReaderContext;
         this.deserializationSchema = deserializationSchema;
         this.offsetsToCommit = new TreeMap<>();
         this.currentOffsetTable = new ConcurrentHashMap<>();
         this.recordsWithSplitIds = new RocketMQRecordsWithSplitIds<>(rocketmqSourceReaderMetrics);
-        this.initFinish = false;
         this.lock = new SpinLock();
 
         this.consumer = consumer;
@@ -231,13 +226,6 @@ public class RocketMQSplitReader<T> implements SplitReader<MessageView, RocketMQ
                             splitsChange.getClass()));
         }
 
-        if (!initFinish) {
-            LOG.info("Start to init reader");
-            SourceInitAssignEvent sourceEvent = new SourceInitAssignEvent();
-            sourceEvent.setSplits(splitsChange.splits());
-            sourceReaderContext.sendSourceEventToCoordinator(sourceEvent);
-            initFinish = true;
-        }
         lock.lock();
 
         LOG.info("Receive split change: " + splitsChange.splits().toString());
@@ -393,10 +381,6 @@ public class RocketMQSplitReader<T> implements SplitReader<MessageView, RocketMQ
                 split.getMessageQueue(),
                 new Tuple2<>(split.getStartingOffset(), split.getStoppingOffset()));
         this.rocketmqSourceReaderMetrics.registerNewMessageQueue(split.getMessageQueue());
-    }
-
-    public void setInitFinish(boolean initFinish) {
-        this.initFinish = initFinish;
     }
 
     private void finishSplitAtRecord(

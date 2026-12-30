@@ -152,9 +152,9 @@ abstract class RocketMQSourceEnumeratorTestBase {
             throws Exception {
         Method m =
                 RocketMQSourceEnumerator.class.getDeclaredMethod(
-                        "initializeSourceSplits", changeResult.getClass());
+                        "initializeSourceSplits", changeResult.getClass(), boolean.class);
         m.setAccessible(true);
-        return invoke(m, e, changeResult);
+        return invoke(m, e, changeResult, false);
     }
 
     protected static void handleSplitChanges(

@@ -18,29 +18,30 @@
 
 package org.apache.flink.connector.rocketmq.source.enumerator;
 
+import org.apache.flink.connector.rocketmq.source.enumerator.RocketMQSourceEnumState.QueueState;
+import org.apache.flink.connector.rocketmq.source.enumerator.RocketMQSourceEnumState.QueueStatus;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 
-import com.alibaba.fastjson2.JSON;
 import org.apache.rocketmq.common.message.MessageQueue;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.util.HashSet;
-import java.util.Set;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+import static org.apache.flink.connector.rocketmq.source.enumerator.RocketMQSourceEnumState.NO_ALLOCATION_CURSOR;
 
 /** The {@link SimpleVersionedSerializer Serializer} for the enumerator state of RocketMQ source. */
 public class RocketMQSourceEnumStateSerializer
         implements SimpleVersionedSerializer<RocketMQSourceEnumState> {
 
-    private static final Logger LOG =
-            LoggerFactory.getLogger(RocketMQSourceEnumStateSerializer.class);
-
-    private static final int CURRENT_VERSION = 0;
+    private static final int CURRENT_VERSION = 2;
+    private static final int ASSIGNED_TAG = 0;
+    private static final int PENDING_TAG = 1;
+    private static final int REVOKED_TAG = 2;
 
     @Override
     public int getVersion() {
@@ -49,55 +50,158 @@ public class RocketMQSourceEnumStateSerializer
 
     @Override
     public byte[] serialize(RocketMQSourceEnumState enumState) throws IOException {
-        Set<MessageQueue> assignments = enumState.getCurrentSplitAssignment();
-
-        LOG.info("Serializer enumerator state, {}", JSON.toJSONString(enumState));
-
         try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
                 DataOutputStream out = new DataOutputStream(baos)) {
-
-            out.writeInt(assignments.size());
-            for (MessageQueue assignment : assignments) {
-                out.writeUTF(assignment.getBrokerName());
-                out.writeUTF(assignment.getTopic());
-                out.writeInt(assignment.getQueueId());
+            out.writeBoolean(enumState.isInitialDiscoveryFinished());
+            Map<MessageQueue, QueueState> queues = enumState.getQueues();
+            out.writeInt(queues.size());
+            for (Map.Entry<MessageQueue, QueueState> entry : queues.entrySet()) {
+                writeQueue(out, entry.getKey());
+                writeQueueState(out, entry.getValue());
             }
-            out.flush();
 
+            int cursor = enumState.getAllocationCursor();
+            out.writeBoolean(cursor != NO_ALLOCATION_CURSOR);
+            if (cursor != NO_ALLOCATION_CURSOR) {
+                out.writeInt(cursor);
+            }
             return baos.toByteArray();
         }
     }
 
     @Override
     public RocketMQSourceEnumState deserialize(int version, byte[] serialized) throws IOException {
-        // Check whether the version of serialized bytes is supported.
-        if (version == CURRENT_VERSION) {
-            Set<MessageQueue> queues = deserializeMessageQueue(serialized);
-            return new RocketMQSourceEnumState(queues);
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(serialized))) {
+            switch (version) {
+                case 0:
+                    Map<MessageQueue, QueueState> assigned = readLegacyAssignedQueues(in);
+                    return new RocketMQSourceEnumState(
+                            assigned, !assigned.isEmpty(), NO_ALLOCATION_CURSOR);
+                case 1:
+                    return readVersionOne(in);
+                case CURRENT_VERSION:
+                    return readVersionTwo(in);
+                default:
+                    throw new IOException("Unsupported enumerator state version: " + version);
+            }
         }
-        throw new IOException(
-                String.format(
-                        "The bytes are serialized with version %d, "
-                                + "while this deserializer only supports version up to %d",
-                        version, getVersion()));
     }
 
-    private Set<MessageQueue> deserializeMessageQueue(byte[] serialized) throws IOException {
-        try (ByteArrayInputStream bais = new ByteArrayInputStream(serialized);
-                DataInputStream in = new DataInputStream(bais)) {
-
-            int size = in.readInt();
-            HashSet<MessageQueue> result = new HashSet<>();
-            for (int i = 0; i < size; i++) {
-                String brokerName = in.readUTF();
-                String topic = in.readUTF();
-                int queueId = in.readInt();
-
-                MessageQueue queue = new MessageQueue(topic, brokerName, queueId);
-                result.add(queue);
-            }
-
-            return result;
+    private static RocketMQSourceEnumState readVersionTwo(DataInputStream in) throws IOException {
+        boolean initialDiscoveryFinished = in.readBoolean();
+        int queueCount = in.readInt();
+        if (queueCount < 0) {
+            throw new IOException("Invalid queue count: " + queueCount);
         }
+        Map<MessageQueue, QueueState> queues = new LinkedHashMap<>();
+        for (int i = 0; i < queueCount; i++) {
+            queues.put(readQueue(in), readQueueState(in));
+        }
+        int cursor = in.readBoolean() ? in.readInt() : NO_ALLOCATION_CURSOR;
+        if (in.read() != -1) {
+            throw new IOException("Unexpected trailing bytes in enumerator state");
+        }
+        return new RocketMQSourceEnumState(queues, initialDiscoveryFinished, cursor);
+    }
+
+    private static RocketMQSourceEnumState readVersionOne(DataInputStream in) throws IOException {
+        Map<MessageQueue, QueueState> queues = readLegacyAssignedQueues(in);
+        // The legacy assigned split cache includes splits not yet sent to readers.
+        readLegacySplitMap(in, queues, false);
+        readLegacySplitMap(in, queues, true);
+
+        int offsetCount = in.readInt();
+        for (int i = 0; i < offsetCount; i++) {
+            readQueue(in);
+            in.readLong();
+        }
+        int ownerCount = in.readInt();
+        for (int i = 0; i < ownerCount; i++) {
+            readQueue(in);
+            in.readInt();
+        }
+        return new RocketMQSourceEnumState(queues, in.readBoolean(), NO_ALLOCATION_CURSOR);
+    }
+
+    private static Map<MessageQueue, QueueState> readLegacyAssignedQueues(DataInputStream in)
+            throws IOException {
+        int size = in.readInt();
+        Map<MessageQueue, QueueState> queues = new LinkedHashMap<>();
+        for (int i = 0; i < size; i++) {
+            queues.put(readQueue(in), QueueState.assigned());
+        }
+        return queues;
+    }
+
+    private static void readLegacySplitMap(
+            DataInputStream in, Map<MessageQueue, QueueState> queues, boolean keepPending)
+            throws IOException {
+        int readerCount = in.readInt();
+        for (int i = 0; i < readerCount; i++) {
+            in.readInt(); // Old subtask ID.
+            int splitCount = in.readInt();
+            for (int j = 0; j < splitCount; j++) {
+                MessageQueue queue = readQueue(in);
+                long startingOffset = in.readLong();
+                long stoppingOffset = in.readLong();
+                boolean isIncrease = in.readBoolean();
+                if (!keepPending || !isIncrease) {
+                    continue;
+                }
+                // A broadcast queue may still be pending even after its first dispatch.
+                QueueState previous = queues.get(queue);
+                if (previous == null
+                        || previous.getStatus() != QueueStatus.PENDING
+                        || startingOffset < previous.getStartingOffset()) {
+                    queues.put(queue, QueueState.pending(startingOffset, stoppingOffset));
+                }
+            }
+        }
+    }
+
+    private static void writeQueueState(DataOutputStream out, QueueState state) throws IOException {
+        switch (state.getStatus()) {
+            case ASSIGNED:
+                out.writeByte(ASSIGNED_TAG);
+                break;
+            case PENDING:
+                out.writeByte(PENDING_TAG);
+                out.writeLong(state.getStartingOffset());
+                out.writeLong(state.getStoppingOffset());
+                break;
+            case REVOKED:
+                out.writeByte(REVOKED_TAG);
+                out.writeLong(state.getResumeOffset());
+                break;
+            default:
+                throw new IOException("Unknown queue status: " + state.getStatus());
+        }
+    }
+
+    private static QueueState readQueueState(DataInputStream in) throws IOException {
+        int tag = in.readUnsignedByte();
+        switch (tag) {
+            case ASSIGNED_TAG:
+                return QueueState.assigned();
+            case PENDING_TAG:
+                return QueueState.pending(in.readLong(), in.readLong());
+            case REVOKED_TAG:
+                return QueueState.revoked(in.readLong());
+            default:
+                throw new IOException("Unknown queue status tag: " + tag);
+        }
+    }
+
+    private static void writeQueue(DataOutputStream out, MessageQueue queue) throws IOException {
+        out.writeUTF(queue.getBrokerName());
+        out.writeUTF(queue.getTopic());
+        out.writeInt(queue.getQueueId());
+    }
+
+    private static MessageQueue readQueue(DataInputStream in) throws IOException {
+        String brokerName = in.readUTF();
+        String topic = in.readUTF();
+        int queueId = in.readInt();
+        return new MessageQueue(topic, brokerName, queueId);
     }
 }
