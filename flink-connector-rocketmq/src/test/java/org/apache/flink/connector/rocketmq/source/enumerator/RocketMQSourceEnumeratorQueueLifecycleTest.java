@@ -36,6 +36,9 @@ import org.apache.flink.connector.rocketmq.source.split.RocketMQSourceSplit;
 
 import org.apache.rocketmq.common.message.MessageQueue;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.InOrder;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -51,20 +54,21 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * Regression suite for queue discovery / assignment / offset restore defects in the remoting source
- * enumerator. Each test pins the fixed behavior for one of the five reported problems; the context
- * double replicates Flink's SourceCoordinatorContext guards (unregistered-subtask event rejection,
- * coordinator-thread hopping, serialized callAsync) so the coordinator-side semantics match
- * production.
- */
+/** Regression tests for remoting queue discovery, assignment, and offset recovery. */
 class RocketMQSourceEnumeratorQueueLifecycleTest extends RocketMQSourceEnumeratorTestBase {
 
     private String topic;
@@ -104,7 +108,12 @@ class RocketMQSourceEnumeratorQueueLifecycleTest extends RocketMQSourceEnumerato
             }
         }
         assertThat(topic).as("bijective hash topic found").isNotNull();
+        return fixture(parallelism, registered, topic);
+    }
 
+    private SplitEnumeratorContext<RocketMQSourceSplit> fixture(
+            int parallelism, int registered, String fixtureTopic) {
+        topic = fixtureTopic;
         SplitEnumeratorContext<RocketMQSourceSplit> ctx = strictContext(parallelism);
         for (int i = 0; i < registered; i++) {
             readers.put(i, null);
@@ -223,10 +232,11 @@ class RocketMQSourceEnumeratorQueueLifecycleTest extends RocketMQSourceEnumerato
     }
 
     private void discover(RocketMQSourceEnumerator e) throws Exception {
+        Method request =
+                RocketMQSourceEnumerator.class.getDeclaredMethod("requestServiceDiscovery");
+        request.setAccessible(true);
         handleSourceQueueChange(
-                e,
-                new RocketMQSourceEnumerator.ServiceDiscoveryResult(
-                        new HashSet<>(route), Collections.emptySet()));
+                e, (RocketMQSourceEnumerator.ServiceDiscoveryResult) request.invoke(e));
     }
 
     private void notifyAssignResult(RocketMQSourceEnumerator e) throws Exception {
@@ -313,15 +323,68 @@ class RocketMQSourceEnumeratorQueueLifecycleTest extends RocketMQSourceEnumerato
                 .allMatch(s -> s.getStartingOffset() == 1L);
     }
 
+    @Test
+    void vanishedPendingQueueIsRevokedWithoutOffsetLookupTest() throws Exception {
+        SplitEnumeratorContext<RocketMQSourceSplit> ctx = fixture(2, 1);
+        Configuration cfg = new Configuration();
+        cfg.set(RocketMQSourceOptions.TOPIC, topic);
+        RocketMQSourceEnumerator e =
+                new RocketMQSourceEnumerator(
+                        OffsetsSelector.earliest(),
+                        OffsetsSelector.latest(),
+                        Boundedness.CONTINUOUS_UNBOUNDED,
+                        cfg,
+                        ctx);
+        setConsumer(e, consumer);
+        route.forEach(
+                queue -> {
+                    minOffsets.put(queue, 7L);
+                    maxOffsets.put(queue, 17L);
+                });
+        discover(e);
+
+        MessageQueue vanished = pendingAssignment(e).get(1).iterator().next().getMessageQueue();
+        assertThat(e.snapshotState(1L).getQueues())
+                .containsEntry(vanished, QueueState.pending(7L, 17L));
+        route.remove(vanished);
+        assertThat(route).hasSize(1);
+        CompletableFuture<Long> failure =
+                CompletableFuture.failedFuture(new IllegalStateException("queue no longer exists"));
+        doReturn(failure).when(consumer).seekMinOffset(vanished);
+        doReturn(failure).when(consumer).seekMaxOffset(vanished);
+        clearInvocations(consumer);
+
+        assertThatCode(() -> discover(e)).doesNotThrowAnyException();
+
+        verify(consumer).fetchMessageQueues(topic);
+        verify(consumer, never()).seekMinOffset(vanished);
+        verify(consumer, never()).seekMaxOffset(vanished);
+        assertThat(pendingSplits(e)).isEmpty();
+        assertThat(allocatedSet(e)).containsExactlyElementsOf(route);
+        assertThat(roundTrip(e.snapshotState(2L)).getQueues())
+                .containsEntry(vanished, QueueState.revoked(7L));
+    }
+
     /**
      * Problem 3 (fixed): startup still honors the configured latest selector, but a queue added at
      * runtime starts at earliest (0) even though the tail is already 7, so messages produced during
      * scale-out are not skipped — matching Kafka/MQTT new-partition semantics.
      */
-    @Test
-    void runtimeAddedQueueStartsAtEarliestTest() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void runtimeAddedQueueStartsAtEarliestTest(boolean useLegacyConstructor) throws Exception {
         SplitEnumeratorContext<RocketMQSourceSplit> ctx = fixture(4, 4);
-        RocketMQSourceEnumerator e = enumerator(ctx, new HashSet<>());
+        Configuration cfg = new Configuration();
+        cfg.set(RocketMQSourceOptions.TOPIC, topic);
+        RocketMQSourceEnumerator e =
+                useLegacyConstructor
+                        ? enumerator(ctx, Collections.emptySet())
+                        : new RocketMQSourceEnumerator(
+                                OffsetsSelector.latest(),
+                                emptyStoppingSelector(),
+                                Boundedness.CONTINUOUS_UNBOUNDED,
+                                cfg,
+                                ctx);
         setConsumer(e, consumer);
         route.forEach(q -> maxOffsets.put(q, 10L));
 
@@ -380,6 +443,37 @@ class RocketMQSourceEnumeratorQueueLifecycleTest extends RocketMQSourceEnumerato
                         Collections.singletonMap(
                                 new MessageQueue(TOPIC, BROKER, 0), QueueState.assigned()));
         assertThat(state.isInitialDiscoveryFinished()).isTrue();
+    }
+
+    @Test
+    void emptyLegacyV0RestoreKeepsReaderOffsetTest() throws Exception {
+        SplitEnumeratorContext<RocketMQSourceSplit> ctx = fixture(1, 1);
+        RocketMQSourceEnumState state =
+                new RocketMQSourceEnumStateSerializer().deserialize(0, new byte[4]);
+        RocketMQSourceEnumerator restored = restoredEnumerator(ctx, state);
+        setConsumer(restored, consumer);
+        MessageQueue existing = mq(0);
+        maxOffsets.put(existing, 100L);
+
+        discover(restored);
+        assertThat(assignments).isEmpty();
+        reportRestoredSplits(restored, 0, new RocketMQSourceSplit(existing, 17L, -1L));
+
+        assertThat(checkedOffsets(restored)).containsEntry(existing, 17L);
+        assertThat(assignments).isEmpty();
+        verify(consumer, never()).seekMaxOffset(existing);
+
+        MessageQueue added = mq(1);
+        route.add(added);
+        minOffsets.put(added, 4L);
+        maxOffsets.put(added, 100L);
+        discover(restored);
+
+        assertThat(allAssignedSplits())
+                .extracting(RocketMQSourceSplit::getMessageQueue)
+                .containsExactly(added);
+        assertThat(assignedSplitFor(added).getStartingOffset()).isEqualTo(4L);
+        assertThat(checkedOffsets(restored)).containsEntry(existing, 17L);
     }
 
     @Test
@@ -463,6 +557,62 @@ class RocketMQSourceEnumeratorQueueLifecycleTest extends RocketMQSourceEnumerato
         assertThat(assignedSplitFor(newQueue).getStartingOffset()).isZero();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void boundedRestoreSignalsAllReadersAfterDiscoveryAndPendingAssignmentTest(
+            boolean discoverBeforeLastReport) throws Exception {
+        SplitEnumeratorContext<RocketMQSourceSplit> ctx = fixture(3, 3, "A");
+        route.remove(mq(2));
+        route.forEach(queue -> maxOffsets.put(queue, 50L));
+        RocketMQSourceEnumState state =
+                new RocketMQSourceEnumState(
+                        Map.of(mq(0), QueueState.assigned(), mq(1), QueueState.pending(4L, 50L)),
+                        true,
+                        RocketMQSourceEnumState.NO_ALLOCATION_CURSOR);
+        Configuration cfg = new Configuration();
+        cfg.set(RocketMQSourceOptions.TOPIC, topic);
+        assertThat(cfg.get(RocketMQSourceOptions.PARTITION_DISCOVERY_INTERVAL_MS)).isPositive();
+        RocketMQSourceEnumerator restored =
+                new RocketMQSourceEnumerator(
+                        OffsetsSelector.latest(),
+                        OffsetsSelector.latest(),
+                        Boundedness.BOUNDED,
+                        cfg,
+                        ctx,
+                        state);
+        setConsumer(restored, consumer);
+        for (int reader = 0; reader < 3; reader++) {
+            restored.addReader(reader);
+        }
+        reportRestoredSplits(restored, 0, new RocketMQSourceSplit(mq(0), 5L, 50L));
+        reportRestoredSplits(restored, 1);
+        if (discoverBeforeLastReport) {
+            discover(restored);
+        }
+        assertThat(assignments).isEmpty();
+        verify(ctx, never()).signalNoMoreSplits(anyInt());
+
+        reportRestoredSplits(restored, 2);
+        if (!discoverBeforeLastReport) {
+            verify(ctx, never()).signalNoMoreSplits(anyInt());
+            discover(restored);
+        }
+
+        verify(consumer).fetchMessageQueues(topic);
+        assertThat(assignments).hasSize(1);
+        assertThat(allAssignedSplits())
+                .extracting(RocketMQSourceSplit::getMessageQueue)
+                .containsExactly(mq(1));
+        assertThat(assignedSplitFor(mq(1)).getStartingOffset()).isEqualTo(4L);
+        assertThat(checkedOffsets(restored)).containsEntry(mq(0), 5L);
+        InOrder order = inOrder(ctx);
+        order.verify(ctx).assignSplits(any());
+        order.verify(ctx, times(3)).signalNoMoreSplits(anyInt());
+        verify(ctx).signalNoMoreSplits(0);
+        verify(ctx).signalNoMoreSplits(1);
+        verify(ctx).signalNoMoreSplits(2);
+    }
+
     @Test
     void rescaleKeepsFlinkReaderAssignmentsAndRedistributesPendingSplitsTest() throws Exception {
         SplitEnumeratorContext<RocketMQSourceSplit> ctx = fixture(4, 3);
@@ -531,6 +681,7 @@ class RocketMQSourceEnumeratorQueueLifecycleTest extends RocketMQSourceEnumerato
         assertThat(state.getQueues()).containsEntry(removed, QueueState.revoked(17L));
         RocketMQSourceEnumerator restored = restoredEnumerator(ctx, state);
         setConsumer(restored, consumer);
+        maxOffsets.put(removed, 100L);
         route.add(removed);
         discover(restored);
         Map<MessageQueue, Integer> owners = new HashMap<>(reflectedQueueToTaskId(e));
@@ -571,6 +722,74 @@ class RocketMQSourceEnumeratorQueueLifecycleTest extends RocketMQSourceEnumerato
         reportAssignedReaders(restored, 2, reflectedQueueToTaskId(e), Collections.emptyMap());
         Map<MessageQueue, Integer> owners = reflectedQueueToTaskId(restored);
         assertThat(owners.get(mq(1))).isNotNull().isNotEqualTo(owners.get(mq(0)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void averageRescalePrefersLessLoadedReaderOverSavedCursorTest(boolean restorePending)
+            throws Exception {
+        // For topic A, the round-robin preference at cursor 3 with two readers is reader 0.
+        SplitEnumeratorContext<RocketMQSourceSplit> ctx = fixture(3, 3, "A");
+        Configuration cfg = new Configuration();
+        cfg.set(RocketMQSourceOptions.TOPIC, topic);
+        cfg.set(RocketMQSourceOptions.ALLOCATE_MESSAGE_QUEUE_STRATEGY, "average");
+        RocketMQSourceEnumerator original =
+                new RocketMQSourceEnumerator(
+                        OffsetsSelector.latest(),
+                        emptyStoppingSelector(),
+                        Boundedness.CONTINUOUS_UNBOUNDED,
+                        cfg,
+                        ctx);
+        setConsumer(original, consumer);
+        discover(original);
+        assertThat(reflectedQueueToTaskId(original).values()).containsExactlyInAnyOrder(0, 1, 2);
+
+        MessageQueue added = mq(3);
+        minOffsets.put(added, 4L);
+        maxOffsets.put(added, 10L);
+        if (restorePending) {
+            // With equal loads at parallelism three, cursor 3 selects the now absent reader 2.
+            readers.remove(2);
+            route.add(added);
+            discover(original);
+            assertThat(pendingAssignment(original)).containsOnlyKeys(2);
+        }
+        RocketMQSourceEnumState state = roundTrip(original.snapshotState(1L));
+        assertThat(state.getAllocationCursor()).isEqualTo(restorePending ? 4 : 3);
+
+        SplitEnumeratorContext<RocketMQSourceSplit> rescaledContext = strictContext(2);
+        readers.put(0, null);
+        readers.put(1, null);
+        RocketMQSourceEnumerator restored =
+                new RocketMQSourceEnumerator(
+                        OffsetsSelector.latest(),
+                        emptyStoppingSelector(),
+                        Boundedness.CONTINUOUS_UNBOUNDED,
+                        cfg,
+                        rescaledContext,
+                        state);
+        setConsumer(restored, consumer);
+        discover(restored);
+        Map<MessageQueue, Integer> restoredOwners = Map.of(mq(0), 0, mq(1), 0, mq(2), 1);
+        reportAssignedReaders(restored, 2, restoredOwners, Collections.emptyMap());
+        if (!restorePending) {
+            assertThat(assignments).isEmpty();
+            assertThat(restored.snapshotState(2L).getAllocationCursor()).isEqualTo(3);
+            route.add(added);
+            discover(restored);
+        }
+
+        assertThat(assignments).hasSize(1);
+        assertThat(assignments.get(0).assignment()).containsOnlyKeys(1);
+        assertThat(allAssignedSplits())
+                .extracting(RocketMQSourceSplit::getMessageQueue)
+                .containsExactly(added);
+        assertThat(assignedSplitFor(added).getStartingOffset()).isEqualTo(4L);
+        assertThat(reflectedQueueToTaskId(restored))
+                .hasSize(4)
+                .containsAllEntriesOf(restoredOwners)
+                .containsEntry(added, 1);
+        assertThat(restored.snapshotState(3L).getAllocationCursor()).isEqualTo(4);
     }
 
     @Test

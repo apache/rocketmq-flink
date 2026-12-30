@@ -32,6 +32,9 @@ Notes:
 
 - The source consumes with `DefaultLitePullConsumer.assign()`; with checkpointing enabled offsets
   are committed on checkpoint (`rocketmq.source.offset.commit.checkpoint`, default true).
+- Bounded sources discover queues once and signal completion of split assignment after sending splits.
+- If a reappearing queue's saved offset is no longer valid, the source logs a warning and starts
+  at the earliest retained offset.
 - On Aliyun commercial 5.x instances the admin route lookup is not available; the source falls
   back to consumer-side offset lookup automatically. Topics and groups must be created in the
   console (mqadmin is not supported there).

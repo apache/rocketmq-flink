@@ -2,6 +2,8 @@ package org.apache.flink.connector.rocketmq.source.enumerator.allocate;
 
 import org.apache.flink.connector.rocketmq.source.split.RocketMQSourceSplit;
 
+import org.apache.rocketmq.common.message.MessageQueue;
+
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -28,6 +30,45 @@ public class AverageAllocateStrategy implements AllocateStrategy {
             int readerIndex =
                     this.getSplitOwner(mq.getTopic(), globalAssignedNumber++, parallelism);
             result.computeIfAbsent(readerIndex, k -> new HashSet<>()).add(mq);
+        }
+        return result;
+    }
+
+    public Map<Integer, Set<RocketMQSourceSplit>> allocateWithCurrentLoad(
+            Collection<RocketMQSourceSplit> splits,
+            int parallelism,
+            int cursor,
+            Map<Integer, Set<RocketMQSourceSplit>> assignments) {
+        int[] load = new int[parallelism];
+        Map<MessageQueue, Integer> owners = new HashMap<>();
+        assignments.forEach(
+                (reader, ownedSplits) ->
+                        ownedSplits.stream()
+                                .filter(RocketMQSourceSplit::getIsIncrease)
+                                .forEach(
+                                        split -> {
+                                            if (owners.putIfAbsent(split.getMessageQueue(), reader)
+                                                    == null) {
+                                                load[reader]++;
+                                            }
+                                        }));
+        Map<Integer, Set<RocketMQSourceSplit>> result = new HashMap<>();
+        for (RocketMQSourceSplit split : splits) {
+            MessageQueue queue = split.getMessageQueue();
+            int preferred = getSplitOwner(split.getTopic(), cursor++, parallelism);
+            Integer owner = owners.get(queue);
+            if (owner == null) {
+                owner = preferred;
+                for (int step = 1; step < parallelism; step++) {
+                    int candidate = (preferred + step) % parallelism;
+                    if (load[candidate] < load[owner]) {
+                        owner = candidate;
+                    }
+                }
+                owners.put(queue, owner);
+                load[owner]++;
+            }
+            result.computeIfAbsent(owner, ignored -> new HashSet<>()).add(split);
         }
         return result;
     }
