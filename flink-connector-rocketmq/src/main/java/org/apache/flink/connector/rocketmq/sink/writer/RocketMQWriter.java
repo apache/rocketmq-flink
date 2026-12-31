@@ -19,6 +19,7 @@ package org.apache.flink.connector.rocketmq.sink.writer;
 
 import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.api.common.eventtime.Watermark;
+import org.apache.flink.api.common.operators.ProcessingTimeService;
 import org.apache.flink.api.connector.sink2.CommittingSinkWriter;
 import org.apache.flink.api.connector.sink2.WriterInitContext;
 import org.apache.flink.configuration.Configuration;
@@ -30,10 +31,13 @@ import org.apache.flink.connector.rocketmq.sink.committer.SendCommittable;
 import org.apache.flink.connector.rocketmq.sink.writer.context.RocketMQSinkContext;
 import org.apache.flink.connector.rocketmq.sink.writer.context.RocketMQSinkContextImpl;
 import org.apache.flink.connector.rocketmq.sink.writer.serializer.RocketMQSerializationSchema;
+import org.apache.flink.metrics.Counter;
+import org.apache.flink.metrics.groups.SinkWriterMetricGroup;
 import org.apache.flink.streaming.connectors.rocketmq.common.selector.MessageQueueSelector;
 import org.apache.flink.util.FlinkRuntimeException;
 
 import org.apache.rocketmq.client.producer.SendResult;
+import org.apache.rocketmq.client.producer.SendStatus;
 import org.apache.rocketmq.common.message.Message;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,13 +52,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class RocketMQWriter<IN> implements CommittingSinkWriter<IN, SendCommittable> {
 
     private static final Logger LOG = LoggerFactory.getLogger(RocketMQWriter.class);
+    private static final long METRICS_SYNC_INTERVAL_MS = 500L;
 
     private final transient InnerProducer producer;
 
@@ -75,6 +82,18 @@ public class RocketMQWriter<IN> implements CommittingSinkWriter<IN, SendCommitta
 
     private final AtomicReference<Throwable> asyncSendException = new AtomicReference<>();
     private final SendCompletionMetrics sendCompletionMetrics = new SendCompletionMetrics();
+
+    private final Counter numRecordsSendCounter;
+    private final Counter numBytesSendCounter;
+    private final Counter numRecordsSendErrorsCounter;
+    private final ProcessingTimeService processingTimeService;
+    private volatile long currentSendTime;
+    // Task-thread-only state publishing callback totals to the standard counters.
+    private ScheduledFuture<?> metricsSyncTimer;
+    private boolean closed;
+    private long syncedRecordsSent;
+    private long syncedBytesSent;
+    private long syncedSendErrors;
 
     public RocketMQWriter(
             Configuration configuration,
@@ -109,8 +128,13 @@ public class RocketMQWriter<IN> implements CommittingSinkWriter<IN, SendCommitta
         org.apache.flink.util.Preconditions.checkArgument(
                 pendingMax > 0, "send.pending.max must be positive");
         this.sendPermits = new Semaphore(pendingMax);
-        initContext.metricGroup().gauge("sendCompletionRt", sendCompletionMetrics::snapshot);
-        initContext.metricGroup().gauge("sendPendingRecords", pendingRecords::get);
+        SinkWriterMetricGroup metricGroup = initContext.metricGroup();
+        this.numRecordsSendCounter = metricGroup.getNumRecordsSendCounter();
+        this.numBytesSendCounter = metricGroup.getNumBytesSendCounter();
+        this.numRecordsSendErrorsCounter = metricGroup.getNumRecordsSendErrorsCounter();
+        metricGroup.setCurrentSendTimeGauge(() -> currentSendTime);
+        metricGroup.gauge("sendCompletionRt", sendCompletionMetrics::snapshot);
+        metricGroup.gauge("sendPendingRecords", pendingRecords::get);
         try {
             serializationSchema.open(
                     initContext.asSerializationSchemaInitializationContext(), rocketmqSinkContext);
@@ -123,6 +147,8 @@ public class RocketMQWriter<IN> implements CommittingSinkWriter<IN, SendCommitta
         } else {
             this.producer = producer;
         }
+        this.processingTimeService = initContext.getProcessingTimeService();
+        scheduleMetricsSync();
     }
 
     @Override
@@ -131,9 +157,12 @@ public class RocketMQWriter<IN> implements CommittingSinkWriter<IN, SendCommitta
         Message message =
                 serializationSchema.serialize(
                         element, rocketmqSinkContext, System.currentTimeMillis());
+        // Read the body size before sending: the completion callback must not dereference the
+        // body, or a null-body message would throw inside the callback and skip the cleanup.
+        long bodyBytes = message.getBody() == null ? 0L : message.getBody().length;
 
         if (deliveryGuarantee == DeliveryGuarantee.EXACTLY_ONCE) {
-            writeInTransaction(message);
+            writeInTransaction(message, bodyBytes);
             return;
         }
 
@@ -162,24 +191,35 @@ public class RocketMQWriter<IN> implements CommittingSinkWriter<IN, SendCommitta
         } catch (RuntimeException | Error e) {
             // A synchronously throwing send never reaches whenComplete, so the capacity and the
             // pending count have to be given back here or the writer would wedge at the limit.
+            long duration = System.nanoTime() - sendStart;
+            sendCompletionMetrics.record(duration, false, bodyBytes);
+            currentSendTime = TimeUnit.NANOSECONDS.toMillis(duration);
             pendingRecords.decrementAndGet();
             sendPermits.release();
             throw e;
         }
         sendFuture.whenComplete(
                 (sendResult, throwable) -> {
-                    sendCompletionMetrics.record(System.nanoTime() - sendStart, throwable == null);
-                    if (throwable != null) {
-                        asyncSendException.compareAndSet(null, throwable);
+                    try {
+                        long duration = System.nanoTime() - sendStart;
+                        sendCompletionMetrics.record(duration, throwable == null, bodyBytes);
+                        currentSendTime = TimeUnit.NANOSECONDS.toMillis(duration);
+                        if (throwable != null) {
+                            asyncSendException.compareAndSet(null, throwable);
+                        }
+                    } finally {
+                        // Capacity must be returned even if recording throws, and the original
+                        // failure must be registered before anything that could itself fail.
+                        pendingRecords.decrementAndGet();
+                        sendPermits.release();
                     }
-                    pendingRecords.decrementAndGet();
-                    sendPermits.release();
                 });
     }
 
-    private void writeInTransaction(Message message) throws IOException {
+    private void writeInTransaction(Message message, long bodyBytes) throws IOException {
         int attempt = 0;
         Exception lastException = null;
+        long sendStart = System.nanoTime();
         while (attempt <= sendRetryTimes) {
             try {
                 SendResult sendResult = producer.sendMessageInTransaction(message).get();
@@ -189,6 +229,11 @@ public class RocketMQWriter<IN> implements CommittingSinkWriter<IN, SendCommitta
                 // producer of its own whose route table may well resolve to a different node.
                 committable.setBrokerAddress(producer.resolvePublishAddress(sendResult));
                 committableMap.put(sendResult.getTransactionId(), committable);
+                long duration = System.nanoTime() - sendStart;
+                // A half message accepted with a non-SEND_OK status is not a standard success.
+                sendCompletionMetrics.record(
+                        duration, sendResult.getSendStatus() == SendStatus.SEND_OK, bodyBytes);
+                currentSendTime = TimeUnit.NANOSECONDS.toMillis(duration);
                 return; // success
             } catch (Exception e) {
                 lastException = e;
@@ -204,11 +249,17 @@ public class RocketMQWriter<IN> implements CommittingSinkWriter<IN, SendCommitta
                         Thread.sleep(sendSleepTimeMs);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
+                        long duration = System.nanoTime() - sendStart;
+                        sendCompletionMetrics.record(duration, false, bodyBytes);
+                        currentSendTime = TimeUnit.NANOSECONDS.toMillis(duration);
                         throw new IOException("Interrupted during send retry", ie);
                     }
                 }
             }
         }
+        long duration = System.nanoTime() - sendStart;
+        sendCompletionMetrics.record(duration, false, bodyBytes);
+        currentSendTime = TimeUnit.NANOSECONDS.toMillis(duration);
         LOG.error(
                 "Send message failed after {} retries, topic={}",
                 sendRetryTimes,
@@ -219,19 +270,56 @@ public class RocketMQWriter<IN> implements CommittingSinkWriter<IN, SendCommitta
 
     @Override
     public void flush(boolean endOfInput) throws IOException, InterruptedException {
-        long deadline =
-                System.nanoTime()
-                        + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(sendTimeoutMs);
-        while (pendingRecords.get() > 0) {
-            checkAsyncException();
-            if (System.nanoTime() >= deadline) {
-                IOException failure = new IOException("Timed out waiting for pending sends");
-                asyncSendException.compareAndSet(null, failure);
-                throw failure;
+        try {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(sendTimeoutMs);
+            while (pendingRecords.get() > 0) {
+                checkAsyncException();
+                if (System.nanoTime() >= deadline) {
+                    IOException failure = new IOException("Timed out waiting for pending sends");
+                    asyncSendException.compareAndSet(null, failure);
+                    throw failure;
+                }
+                Thread.sleep(10);
             }
-            Thread.sleep(10);
+            checkAsyncException();
+        } finally {
+            syncStandardMetrics();
         }
-        checkAsyncException();
+    }
+
+    private void scheduleMetricsSync() {
+        metricsSyncTimer =
+                processingTimeService.registerTimer(
+                        processingTimeService.getCurrentProcessingTime() + METRICS_SYNC_INTERVAL_MS,
+                        this::onMetricsSyncTimer);
+    }
+
+    private void onMetricsSyncTimer(long timestamp) {
+        if (!closed) {
+            syncStandardMetrics();
+            scheduleMetricsSync();
+        }
+    }
+
+    // Flink counters must only be updated on the task thread, not on producer callback threads.
+    private void syncStandardMetrics() {
+        // One locked snapshot so the three counters never disagree about the same completion.
+        long[] totals = sendCompletionMetrics.totals();
+        long records = totals[0];
+        long bytes = totals[1];
+        long errors = totals[2];
+        if (records != syncedRecordsSent) {
+            numRecordsSendCounter.inc(records - syncedRecordsSent);
+            syncedRecordsSent = records;
+        }
+        if (bytes != syncedBytesSent) {
+            numBytesSendCounter.inc(bytes - syncedBytesSent);
+            syncedBytesSent = bytes;
+        }
+        if (errors != syncedSendErrors) {
+            numRecordsSendErrorsCounter.inc(errors - syncedSendErrors);
+            syncedSendErrors = errors;
+        }
     }
 
     private void checkAsyncException() throws IOException {
@@ -260,6 +348,8 @@ public class RocketMQWriter<IN> implements CommittingSinkWriter<IN, SendCommitta
 
     @Override
     public void close() throws Exception {
+        closed = true;
+        metricsSyncTimer.cancel(false);
         try {
             flush(true);
         } finally {
@@ -272,15 +362,21 @@ public class RocketMQWriter<IN> implements CommittingSinkWriter<IN, SendCommitta
         private long count;
         private long nanos;
         private long failed;
+        private long bytes;
 
-        synchronized void record(long duration, boolean success) {
+        synchronized void record(long duration, boolean success, long messageBytes) {
             if (!success) {
                 failed++;
                 return;
             }
             count++;
             nanos += duration;
+            bytes += messageBytes;
             buckets[(int) Math.min(duration / 250_000L, buckets.length - 1L)]++;
+        }
+
+        synchronized long[] totals() {
+            return new long[] {count, bytes, failed};
         }
 
         synchronized String snapshot() {

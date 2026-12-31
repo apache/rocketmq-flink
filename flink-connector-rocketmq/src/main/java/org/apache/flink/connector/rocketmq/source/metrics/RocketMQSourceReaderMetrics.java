@@ -62,6 +62,11 @@ public class RocketMQSourceReaderMetrics {
     private final Counter commitsSucceeded;
     private final Counter commitsFailed;
     private final Counter bytesConsumedTotal;
+    private final Counter numBytesIn;
+    private final Counter numRecordsInErrors;
+    private final AtomicLong fetchedBytes = new AtomicLong();
+    // Task-thread-only state publishing fetcher-side byte totals to the standard counter.
+    private long publishedBytesIn;
     private final Map<MessageQueue, QueueMetrics> queues = new ConcurrentHashMap<>();
 
     public RocketMQSourceReaderMetrics(SourceReaderMetricGroup sourceReaderMetricGroup) {
@@ -74,6 +79,8 @@ public class RocketMQSourceReaderMetrics {
                         .addGroup(ROCKETMQ_CONSUMER_METRIC_GROUP)
                         .addGroup(CONSUMER_FETCH_MANAGER_GROUP);
         this.bytesConsumedTotal = fetchManagerGroup.counter(BYTES_CONSUMED_TOTAL);
+        this.numBytesIn = sourceReaderMetricGroup.getIOMetricGroup().getNumBytesInCounter();
+        this.numRecordsInErrors = sourceReaderMetricGroup.getNumRecordsInErrorsCounter();
         fetchManagerGroup.gauge(RECORDS_LAG, (Gauge<Long>) this::getTotalLag);
 
         sourceReaderMetricGroup.setPendingRecordsGauge((Gauge<Long>) this::getTotalLag);
@@ -125,6 +132,25 @@ public class RocketMQSourceReaderMetrics {
 
     public void recordBytesConsumed(long bytes) {
         bytesConsumedTotal.inc(bytes);
+        fetchedBytes.addAndGet(bytes);
+    }
+
+    /**
+     * Publishes fetched-byte deltas to the standard numBytesIn counter, from which Flink derives
+     * the inflow throughput. Must run on the task thread: the split fetcher only accumulates,
+     * because Flink counters are not safe to update from fetcher threads.
+     */
+    public void publishNumBytesIn() {
+        long total = fetchedBytes.get();
+        if (total != publishedBytesIn) {
+            numBytesIn.inc(total - publishedBytesIn);
+            publishedBytesIn = total;
+        }
+    }
+
+    /** Counts a record dropped because it could not be deserialized. */
+    public void recordRecordInError() {
+        numRecordsInErrors.inc();
     }
 
     public void recordCommitSucceeded() {

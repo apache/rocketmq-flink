@@ -19,6 +19,7 @@
 package org.apache.flink.connector.rocketmq.source.reader;
 
 import org.apache.flink.annotation.VisibleForTesting;
+import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.api.java.tuple.Tuple2;
@@ -35,6 +36,7 @@ import org.apache.flink.connector.rocketmq.source.metrics.RocketMQSourceReaderMe
 import org.apache.flink.connector.rocketmq.source.split.RocketMQSourceSplit;
 import org.apache.flink.connector.rocketmq.source.split.RocketMQSourceSplitState;
 import org.apache.flink.connector.rocketmq.source.util.UtilAll;
+import org.apache.flink.core.io.InputStatus;
 
 import org.apache.rocketmq.common.message.MessageQueue;
 import org.slf4j.Logger;
@@ -91,6 +93,13 @@ public class RocketMQSourceReader<T>
         SourceInitAssignEvent event = new SourceInitAssignEvent();
         event.setSplits(super.snapshotState(0L));
         context.sendSourceEventToCoordinator(event);
+    }
+
+    @Override
+    public InputStatus pollNext(ReaderOutput<T> output) throws Exception {
+        // pollNext runs on the task thread; the fetcher only accumulates byte totals.
+        rocketmqSourceReaderMetrics.publishNumBytesIn();
+        return super.pollNext(output);
     }
 
     @Override

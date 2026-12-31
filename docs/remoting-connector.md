@@ -126,6 +126,11 @@ Reported per message queue under `RocketmqSourceReader`, keyed by `topic` and
 | `commitsSucceeded` / `commitsFailed` | Counter | Offset commit results, under the reader group |
 | `bytes-consumed-total` | Counter | Under `RocketMQConsumer.consumer-fetch-manager-metrics` |
 
+Fetched bytes also advance Flink's standard `numBytesIn` (the framework
+inflow throughput is derived from it): the split fetcher accumulates them and
+the reader publishes the deltas on the task thread. Records dropped because
+they cannot be deserialized increment the standard `numRecordsInErrors`.
+
 The lag of every assigned queue is also summed into Flink's standard
 `pendingRecords`. Lag needs the broker's maximum offset, so the reader refreshes
 it asynchronously at most once every ten seconds; reading a metric never
@@ -134,6 +139,25 @@ triggers a remote call.
 A queue with a positive `records-lag` and no records being emitted means the
 broker is not delivering to this consumer group, which is how an unregistered
 group or a missing subscription relationship shows up.
+
+## Sink metrics
+
+Standard Flink sink metrics maintained by the writer:
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `numRecordsSend` | Counter | Records whose send completed successfully |
+| `numBytesSend` | Counter | Message body bytes of successfully sent records |
+| `numRecordsSendErrors` | Counter | Records whose send ultimately failed |
+| `currentSendTime` | Gauge | Duration of the most recent send completion (ms) |
+
+Async send completions are counted on producer callback threads; transactional
+sends are counted on the task thread, and a half message accepted with a
+non-`SEND_OK` status counts as an error. The writer publishes counter deltas on
+the task thread on flush and on a 500 ms processing-time schedule,
+including when checkpointing is disabled and no new records arrive.
+Custom gauges `sendCompletionRt` (cumulative completion histogram) and
+`sendPendingRecords` (in-flight sends) are reported alongside.
 
 ## Sink options (`rocketmq.sink.*`)
 

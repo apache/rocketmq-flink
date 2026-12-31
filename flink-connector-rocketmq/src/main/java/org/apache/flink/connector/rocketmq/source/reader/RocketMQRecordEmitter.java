@@ -20,6 +20,7 @@ package org.apache.flink.connector.rocketmq.source.reader;
 
 import org.apache.flink.api.connector.source.SourceOutput;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
+import org.apache.flink.connector.rocketmq.source.metrics.RocketMQSourceReaderMetrics;
 import org.apache.flink.connector.rocketmq.source.reader.deserializer.RocketMQDeserializationSchema;
 import org.apache.flink.connector.rocketmq.source.split.RocketMQSourceSplitState;
 import org.apache.flink.util.Collector;
@@ -38,8 +39,13 @@ public class RocketMQRecordEmitter<T>
     private final RocketMQDeserializationSchema<T> deserializationSchema;
     private final SourceOutputWrapper<T> sourceOutputWrapper = new SourceOutputWrapper<>();
 
-    public RocketMQRecordEmitter(RocketMQDeserializationSchema<T> deserializationSchema) {
+    private final RocketMQSourceReaderMetrics metrics;
+
+    public RocketMQRecordEmitter(
+            RocketMQDeserializationSchema<T> deserializationSchema,
+            RocketMQSourceReaderMetrics metrics) {
         this.deserializationSchema = deserializationSchema;
+        this.metrics = metrics;
     }
 
     @Override
@@ -78,6 +84,7 @@ public class RocketMQRecordEmitter<T>
                     element.getQueueId(),
                     element.getQueueOffset(),
                     e);
+            metrics.recordRecordInError();
         }
         splitState.setCurrentOffset(element.getQueueOffset() + 1);
     }
