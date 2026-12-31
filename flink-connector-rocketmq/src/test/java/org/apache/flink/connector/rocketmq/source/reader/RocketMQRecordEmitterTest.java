@@ -21,9 +21,11 @@ package org.apache.flink.connector.rocketmq.source.reader;
 import org.apache.flink.api.common.eventtime.Watermark;
 import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceOutput;
+import org.apache.flink.connector.rocketmq.source.metrics.RocketMQSourceReaderMetrics;
 import org.apache.flink.connector.rocketmq.source.reader.deserializer.RocketMQSchemaWrapper;
 import org.apache.flink.connector.rocketmq.source.split.RocketMQSourceSplit;
 import org.apache.flink.connector.rocketmq.source.split.RocketMQSourceSplitState;
+import org.apache.flink.metrics.groups.SourceReaderMetricGroup;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.util.Collector;
@@ -37,14 +39,21 @@ import java.net.InetSocketAddress;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.mock;
 
 /** Test for {@link RocketMQRecordEmitter}. */
 public class RocketMQRecordEmitterTest {
 
+    private static RocketMQSourceReaderMetrics readerMetrics() {
+        return new RocketMQSourceReaderMetrics(
+                mock(SourceReaderMetricGroup.class, RETURNS_DEEP_STUBS));
+    }
+
     @Test
     public void testEmitRecord() throws IOException {
         RocketMQRecordEmitter<RowData> recordEmitter =
-                new RocketMQRecordEmitter<>(new RocketMQSchemaWrapper<>());
+                new RocketMQRecordEmitter<>(new RocketMQSchemaWrapper<>(), readerMetrics());
         MessageExt message =
                 new MessageExt(
                         1,
@@ -78,7 +87,7 @@ public class RocketMQRecordEmitterTest {
     @Test
     public void testUndeserializableRecordIsDroppedAndOffsetAdvances() throws IOException {
         RocketMQRecordEmitter<RowData> recordEmitter =
-                new RocketMQRecordEmitter<>(new ThrowingSchemaWrapper<>());
+                new RocketMQRecordEmitter<>(new ThrowingSchemaWrapper<>(), readerMetrics());
         MessageExt message =
                 new MessageExt(
                         1,
@@ -106,7 +115,7 @@ public class RocketMQRecordEmitterTest {
     @Test
     public void testSinkFailureDuringCollectIsNotSwallowed() {
         RocketMQRecordEmitter<RowData> recordEmitter =
-                new RocketMQRecordEmitter<>(new CollectingSchemaWrapper<>());
+                new RocketMQRecordEmitter<>(new CollectingSchemaWrapper<>(), readerMetrics());
         MessageExt message =
                 new MessageExt(
                         1,
